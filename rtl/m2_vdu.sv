@@ -59,7 +59,7 @@ module m2_vdu (
 	ppc_ram #(.W(64), .AW(10)) lbuf (.clk, .we(bwe), .wa({!bank, bwa}), .wd(m_dout), .ra({bank, bra}), .rd(bq));
 
 	// ---- following the list ----------------------------------------------------------------------------------------------
-	typedef enum logic [3:0] { S_WAIT, S_NEW, S_WORD, S_WORDW, S_CMD, S_LINE, S_FETCH, S_FETCHW, S_DONE } st_t;
+	typedef enum logic [3:0] { S_WAIT, S_NEW, S_WORD, S_WORDW, S_CMD, S_LINE, S_FETCH, S_FETCHW, S_DONE, S_RR, S_RRW } st_t;
 	st_t         st;
 	logic [8:0]  ln;                    // the line being got ready
 	logic [8:0]  v;                     // the line the list has got to
@@ -101,12 +101,30 @@ module m2_vdu (
 
 	logic [8:0]  vpos_q;
 	wire         l_start = vpos != vpos_q;
+	// The block's buffer address again, late in its first line: the chip takes the address at the end of the raster line its first
+	// line is read in (VLOC changing to the next; FZ-35S vlatch), and the M2 OS's
+	// buffer swap (stompomatic.c) reads VLOC once and writes the header up to a line later, counting on that. The header and the
+	// first line are read at the line's start as before (the line's whole time for its fetch); the address word is read once more
+	// RR_W clocks before the line's end, and if it changed, the block's lines after the first come from the new buffer (the first,
+	// already fetched, from the old). A block of one line, or with no DMA, isn't read again. The raster line: 857 pixels of 5
+	// clocks (the arcade monitor's 673 of 4)
+`ifndef VDU_RR_W
+`define VDU_RR_W 300
+`endif
+	logic [12:0] lclk;                  // clocks since the raster line started
+	always_ff @(posedge clk) lclk <= l_start ? 13'd0 : lclk == 13'h1fff ? lclk : lclk + 13'd1;
+	wire  [12:0] rr_at = arc ? 13'(2692 - `VDU_RR_W) : 13'(4285 - `VDU_RR_W);
+	wire         rr_time = lclk >= rr_at;
+	logic        rr_due;                // the block's address is to be read again this line
+	logic [31:2] rr_a;                  // where (the header's address word)
+	logic [31:0] rr_v;                  // and what was taken
+	wire  [31:0] rr_w = rr_a[2] ? w32_hi : w32;
 	wire  [8:0]  shown = vpos + V_SHOWN;           // the line shown now, 0-261 (0-415)
 	wire  [8:0]  shown_nx = shown >= V_LAST ? 9'd0 : shown + 9'd1;
 
-	assign m_rd = st == S_WORD || st == S_FETCH;
+	assign m_rd = st == S_WORD || st == S_FETCH || st == S_RR;
 	assign m_four = st == S_FETCH;
-	assign m_a = st == S_FETCH ? f_a[31:3] : addr[31:3];
+	assign m_a = st == S_FETCH ? f_a[31:3] : st == S_RR ? rr_a[31:3] : addr[31:3];
 	assign bwe = st == S_FETCHW && m_ready;
 	assign bwa = f_w;
 
@@ -124,9 +142,11 @@ module m2_vdu (
 			if (l_start) go <= 1'b1;
 			case (st)
 				S_WAIT:
-					if (go || l_start)
+					if (rr_due && rr_time && !go && !l_start) st <= S_RR;
+					else if (go || l_start)
 					begin
 						go <= 1'b0;
+						rr_due <= 1'b0;
 						// the line got ready is now shown
 						bank <= !bank;
 						c_show <= n_show; c_off <= n_off; c_hs <= n_hs; c_hw <= n_hw; c_hd <= n_hd; c_fmt <= n_fmt;
@@ -155,7 +175,7 @@ module m2_vdu (
 						begin
 							case (w_i)
 								2'd0: ctl <= w;
-								2'd1: begin lower <= w; if (ctl[21]) sig <= {sig[26:0], sig[31:27]} ^ w; end
+								2'd1: begin lower <= w; if (ctl[21]) sig <= {sig[26:0], sig[31:27]} ^ w; rr_a <= addr[31:2]; rr_v <= w; rr_due <= ctl[21] && ctl[8:0] != 9'd1; end
 								2'd2: ;
 								default: next <= w;
 							endcase
@@ -233,6 +253,17 @@ module m2_vdu (
 							// (if the line's started, what's been read must do)
 							st <= f_n > 9'd1 && !go && !l_start ? S_FETCH : S_DONE;
 						end
+					end
+				S_RR:	// (left if the next line starts first)
+					if (!m_busy) st <= S_RRW;
+					else if (go || l_start) begin rr_due <= 1'b0; st <= S_WAIT; end
+				S_RRW:
+					if (m_ready)
+					begin
+						// (changed: the lines after the first from the new buffer, as far into it as the first had come)
+						if (rr_w != rr_v) lower <= lower + (rr_w - rr_v);
+						rr_due <= 1'b0;
+						st <= S_WAIT;
 					end
 				S_DONE:
 				begin
