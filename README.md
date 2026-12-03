@@ -233,10 +233,13 @@ Trigger, Reload, Start and Coin. The default pad layout: B is the trigger, A rel
   the stick points and back to the middle when it's let go; a full push keeps it moving, out to the edges) or Move (the stick
   moves the aim while it's pushed, as the d-pad does).
 - **Mouse**: its movement aims, its left button is the trigger and its right reloads, with a crosshair.
-- **Sinden**: a Sinden gun, with the white border it needs round the picture (Sinden border, below) and no crosshair.
-- **Light gun**: any other gun that MiSTer sees as a pad's left analog stick (GUN4IR and the like), with no border and no crosshair.
+- **Sinden**: a Sinden gun, with the white border it needs round the picture (Sinden border, below).
+- **Light gun**: any other gun that MiSTer sees as a pad's left analog stick (GUN4IR and the like), with no border.
 
-Crosshair (On, Off) is for the players on Controller or Mouse; a player's crosshair shows once that player has aimed or fired,
+Crosshair (On, Off; On by default) is for every gun player, whatever the Input: drawn where the game is told that player aims,
+so with a Sinden or another gun it shows the gun's tracking. A gun that depends on a tracking set-up (a Sinden's white border, a
+GUN4IR's IR markers) needs this as much as a pad does: it shows how precisely the gun is tracked, any jitter, and when the tracking
+struggles. Set it to Off to play without one. A player's crosshair shows once that player has aimed or fired,
 so an idle player's isn't in the way. Off-screen edge is for the guns: how near the left or right edge, or the top, a gun counts as
 off the screen. MiSTer gives a Sinden's trigger and reload as the mouse's buttons, and joins every mouse's and gun's buttons into
 one, so the mouse's buttons go to the first player on Mouse, Sinden or Light gun: two Sindens' triggers can't be told apart.
@@ -262,7 +265,7 @@ Pause again goes on (a reset ends it too). While paused, Step runs one frame and
 | CRT Adjust (page) | Off, On; H-Size 0 to +5 and -16 to -1, H-Position -48 to +16, V-Shift -16 to +15: rmonic79's CRT Adjust (`modules/crt-adjust`, `rtl/m2_crt.sv`) for an analog CRT, Hell Night's 24 kHz too: the picture is sized and moved through a line buffer while the sync keeps its timing, so the monitor stays locked. A size step is 1/80 of a pixel (1/64 in Hell Night), about 8 pixels across the picture; a position step is 2 pixels. The position stops where the picture would reach into the hsync pulse or past the line's end, so a line is always whole: in the 640 x 240 games H-Size +2 to +5 stop it further left (at +5 from -2: the picture moves 4 pixels left), and -13 to -16 at -47 and -46; in Hell Night it goes from -23 at H-Size 0 (-14 at -16, -25 at +5) to +16 (+14, +9 and +5 at H-Size +3, +4 and +5). Far left, the picture is in the black before it that a CRT measures: if its brightness changes there, move it back. Off, the picture passes straight through, as before |
 | P1 Input, P2 Input, P3 Input (gun games; P3 in Evil Night and Hell Night) | Controller (the default), Mouse, Sinden, Light gun: what the player aims with (above) |
 | Controller stick (shown with a player on Controller) | Position, Move |
-| Crosshair (shown with a player on Controller or Mouse) | On, Off: each such player's, once that player aims |
+| Crosshair (shown in the gun games) | On, Off: every gun player's, whatever the Input, once that player aims |
 | Sinden border (shown with a player on Sinden) | 16 px, 24 px, 8 px: the white border a Sinden gun needs (above) |
 | Off-screen edge (shown with a player on Sinden or Light gun) | 4 px, 2 px, 8 px, 10 px: a gun this near the left or right edge, or the top, is off the screen (to reload) |
 | Service mode | Off, On: the game's service menu |

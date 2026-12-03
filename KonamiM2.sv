@@ -101,7 +101,7 @@ localparam CONF_STR = {
 	"H1O[56:55],P2 Input,Controller,Mouse,Sinden,Light gun;",
 	"H2O[58:57],P3 Input,Controller,Mouse,Sinden,Light gun;",
 	"H3O[59],Controller stick,Position,Move;",  // (Position: the aim where the stick points, a full push moving it on; Move: moved while pushed, as the d-pad)
-	"H4O[60],Crosshair,On,Off;",  // (a Controller's or the Mouse's, once that player aims)
+	"H4O[60],Crosshair,On,Off;",  // (every gun player's, whatever the Input, once that player aims. A gun that depends on a tracking set-up (a Sinden's border, IR markers) needs it too: it shows where the game is told the gun aims, so precision, jitter and lost tracking can be seen. Off for none)
 	"H5O[62:61],Sinden border,16 px,24 px,8 px;",  // (a white border round the picture for a Sinden gun's camera: rtl/m2_guns.sv)
 	"H6O[52:51],Off-screen edge,4 px,2 px,8 px,10 px;",  // (a gun this near the left, right or top edge is off the screen: reloads)
 	"H1-;",
@@ -180,7 +180,7 @@ hps_io #(.CONF_STR(CONF_STR)) hps_io
 
 	.buttons(buttons),
 	.status(status),
-	.status_menumask({8'd0, ~status[63], ~gun_game | ~|in_gun, ~gun_game | ~|in_sin, ~gun_game | ~|(in_ctl | in_ms), ~gun_game | ~|in_ctl, ~gun_game | board[2], ~gun_game, direct_video}),
+	.status_menumask({8'd0, ~status[63], ~gun_game | ~|in_gun, ~gun_game | ~|in_sin, ~gun_game, ~gun_game | ~|in_ctl, ~gun_game | board[2], ~gun_game, direct_video}),
 	.forced_scandoubler(forced_scandoubler),
 	.direct_video(direct_video),
 	.gamma_bus(gamma_bus),
@@ -364,7 +364,7 @@ wire [15:0] gun_ana [0:2] = '{joystick_l_analog_0, joystick_l_analog_1, joystick
 wire  [1:0] gun_mode [0:2] = '{gun_in[0][1] ? 2'd1 : gun_in[0] == 2'd0 && status[59] ? 2'd2 : 2'd0,
                                gun_in[1][1] ? 2'd1 : gun_in[1] == 2'd0 && status[59] ? 2'd2 : 2'd0,
                                gun_in[2][1] ? 2'd1 : gun_in[2] == 2'd0 && status[59] ? 2'd2 : 2'd0};
-wire  [2:0] gun_show = gun_game && !status[60] ? in_ctl | in_ms : 3'b000;   // (a light gun has no crosshair)
+wire  [2:0] gun_show = gun_game && !status[60] ? gun_here : 3'b000;   // (every player there, whatever the Input: drawn where that player's aim is given to the game, so a Sinden's or an IR gun's tracking, its precision and jitter can be checked by eye; the OSD's Crosshair Off turns them all off)
 wire  [9:0] gun_x_o [0:2];
 wire  [8:0] gun_y_o [0:2];
 `ifndef NO_GUN_BOARD
