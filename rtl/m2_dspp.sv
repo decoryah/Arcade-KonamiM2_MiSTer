@@ -1,11 +1,26 @@
 // m2_dspp: the BDA's audio DSP ("Don's Super Performing Processor"), as MAME 0.289's dspp.cpp has it: a program of 16-bit words, 1K of
 // them, working on 1K of 16-bit data with registers in it, FIFOs of samples filled by DMA, and two words a frame to the DACs. It doesn't
 // need MAME's speed: the OS's program spends 90 % of its time waiting for room in the output FIFO, so a word takes a few clocks here.
-// Not here, as nothing uses them: DMA out of a FIFO, SQXD samples, channels above 15 (a program can only reach 16), the consumed interrupt,
-// the host's writes to a FIFO.
+// Channels: 32 in every build, as the chip (IMSA's movies stream their sound in on channels 16 and up; MAME's dspp.cpp has 32, the
+// program reaching each at 0x300 + 8 x channel, offsets 0-5, with the I/O registers at offsets 6 and 7), with SQXD and DMA out of a FIFO.
+// Not here, as nothing uses them: the consumed interrupt, the host's writes to a FIFO.
 //
 // The host's reads are ready a clock after the address: pre_a is the address of the access coming up, a the access itself.
 `default_nettype none
+// DSPP_SMALL: a development build's DSP with 16 channels, no SQXD, no DMA out of a FIFO (not the chip: for room only, never a release)
+`undef DSPP_WIDE
+`ifndef DSPP_SMALL
+`define DSPP_WIDE
+`endif
+//
+//
+// DSPP_PLAIN: the console's 32 channels (IMSA's movies need them to play at all) without SQXD and DMA out of a FIFO
+`undef DSPP_EXTRA
+`ifdef DSPP_PLAIN
+`define DSPP_EXTRA 1'b0
+`else
+`define DSPP_EXTRA 1'b1
+`endif
 module m2_dspp #(parameter logic FROZEN = 1'b0) (   // FROZEN: the counter and the noise stay put (the bench)
 	input  logic        clk,
 	input  logic        rst,
@@ -22,12 +37,27 @@ module m2_dspp #(parameter logic FROZEN = 1'b0) (   // FROZEN: the counter and t
 	input  logic        m_busy,
 	input  logic        m_ready,
 	input  logic [63:0] m_dout,
+	// DMA out of a FIFO: a sample's two bytes a write, through the bus's DMA port (rtl/m2_boot.sv)
+	output logic        mw_we,
+	output logic [31:3] mw_a,
+	output logic [63:0] mw_wd,
+	output logic [7:0]  mw_be,
+	input  logic        mw_taken,       // (a clock: this write is taken)
 
 	input  logic        dac_tick,       // 44.1 kHz: the next two words to the DACs
 	output logic [15:0] dac_l,
 	output logic [15:0] dac_r
 );
 	// ---- memories: code and data have a copy for the host's reads -------------------------------------------------------
+`ifdef DSPP_WIDE
+	localparam int NCH = 32, CB = 5;    // the channels, and the bits of a channel's number
+	localparam bit SQXD = `DSPP_EXTRA;         // SQXD samples (IMSA's engine sounds)
+	localparam bit ODMA = `DSPP_EXTRA;         // DMA out of a FIFO (IMSA: 2.8 M samples in its census run)
+`else
+	localparam int NCH = 16, CB = 4;
+	localparam bit SQXD = 1'b0;
+	localparam bit ODMA = 1'b0;
+`endif
 	logic [9:0]  pc, pc_n, ra, ra_n;
 	logic [15:0] c_q, d_q, hc_q, hd_q, c_r, d_r;
 	logic        d_we;
@@ -55,27 +85,27 @@ module m2_dspp #(parameter logic FROZEN = 1'b0) (   // FROZEN: the counter and t
 	end
 
 	// the FIFOs: 8 words a channel, and slot 8 the last the program had
-	logic [7:0]  fa_n, fa;
+	logic [CB+3:0] fa_n, fa;
 	logic        f_we;
-	logic [7:0]  f_wa;
+	logic [CB+3:0] f_wa;
 	logic [15:0] f_wd, f_q;
-	ppc_ram #(.W(16), .AW(8)) fifo (.clk, .we(f_we), .wa(f_wa), .wd(f_wd), .ra(fa_n), .rd(f_q));
-	logic [2:0]  dspi [0:15];
-	logic [3:0]  depth [0:15];
+	ppc_ram #(.W(16), .AW(CB+4)) fifo (.clk, .we(f_we), .wa(f_wa), .wd(f_wd), .ra(fa_n), .rd(f_q));
+	logic [2:0]  dspi [0:NCH-1];
+	logic [3:0]  depth [0:NCH-1];
 
 	// the DMA registers: current address, current count, next address, next count, by channel
 	logic        r_we;
-	logic [5:0]  r_wa, r_ra;
+	logic [CB+1:0] r_wa, r_ra;
 	logic [31:0] r_wd, r_q, hr_q, r_r, hr_r, r_bw;
 	logic        r_by, hr_by;
-	ppc_ram_s #(.W(32), .AW(6)) dregs  (.clk, .we(r_we), .wa(r_wa), .wd(r_wd), .ra(r_ra), .rd(r_r));
-	ppc_ram_s #(.W(32), .AW(6)) hdregs (.clk, .we(r_we), .wa(r_wa), .wd(r_wd), .ra(pre_a[5:0]), .rd(hr_r));
+	ppc_ram_s #(.W(32), .AW(CB+2)) dregs  (.clk, .we(r_we), .wa(r_wa), .wd(r_wd), .ra(r_ra), .rd(r_r));
+	ppc_ram_s #(.W(32), .AW(CB+2)) hdregs (.clk, .we(r_we), .wa(r_wa), .wd(r_wd), .ra(pre_a[CB+1:0]), .rd(hr_r));
 	assign r_q = r_by ? r_bw : r_r;
 	assign hr_q = hr_by ? r_bw : hr_r;
 	always_ff @(posedge clk)
 	begin
 		r_by <= r_we && r_wa == r_ra;
-		hr_by <= r_we && r_wa == pre_a[5:0];
+		hr_by <= r_we && r_wa == pre_a[CB+1:0];
 		r_bw <= r_wd;
 	end
 
@@ -92,14 +122,16 @@ module m2_dspp #(parameter logic FROZEN = 1'b0) (   // FROZEN: the counter and t
 	// ---- registers ----------------------------------------------------------------------------------------------------
 	logic        gwilling, audlock;
 	logic [31:0] partial_int, int_enable;
-	logic [15:0] ch_enable, ch_8bit, dmanext_int, dmanext_en, underover_int, next_valid, go_forever;
+	logic [NCH-1:0] ch_enable, ch_8bit, dmanext_int, dmanext_en, underover_int, next_valid, go_forever;
+	logic [NCH-1:0] ch_sqxd;            // (SQXD)
+	logic [NCH-1:0] ch_dir;             // (1: the FIFO goes out, DSP to memory)
 	logic [15:0] duration;
 	logic [31:0] up_time;
 	logic [31:0] sh_ca, sh_cc, sh_na, sh_nc;
 	logic [15:0] tclock, noise;
 	logic [15:0] osc_phase;
 	logic [1:0]  last_osc;
-	wire [31:0]  host_int = partial_int | 32'((dmanext_int & dmanext_en) != 16'h0);
+	wire [31:0]  host_int = partial_int | 32'((dmanext_int & dmanext_en) != '0);
 
 	// ---- the program --------------------------------------------------------------------------------------------------
 	typedef enum logic [4:0] {
@@ -145,11 +177,11 @@ module m2_dspp #(parameter logic FROZEN = 1'b0) (   // FROZEN: the counter and t
 
 	logic        p_w;                   // this clock's write
 	logic        pop_ev;
-	logic [3:0]  pop_ch;
+	logic [CB-1:0] pop_ch;
 	logic [1:0]  pop_k;
 	logic        p_fw;
 	logic [15:0] p_fwd;
-	logic [7:0]  p_fwa;
+	logic [CB+3:0] p_fwa;
 	logic        push_ev;
 	logic        stk_push;
 	logic        under;
@@ -167,8 +199,12 @@ module m2_dspp #(parameter logic FROZEN = 1'b0) (   // FROZEN: the counter and t
 	endfunction
 
 	// the place being read, the special ones
+`ifdef DSPP_WIDE
+	wire         ra_fifo = ra[9:8] == 2'b11 && ra[2:0] < 3'd6;
+`else
 	wire         ra_fifo = ra[9:7] == 3'b110;
-	wire [3:0]   ra_ch = ra[6:3];
+`endif
+	wire [CB-1:0] ra_ch = ra[CB+2:3];
 	wire [3:0]   ra_depth = depth[ra_ch];
 	wire [2:0]   ra_dspi = dspi[ra_ch];
 	logic [15:0] ra_spec;
@@ -308,7 +344,12 @@ module m2_dspp #(parameter logic FROZEN = 1'b0) (   // FROZEN: the counter and t
 	assign d_we = w_do && w_a < 10'h2e0;
 	assign d_wa = w_a;
 	assign d_wd = w_v;
-	wire [3:0]   wa_ch = wa[6:3];
+	wire [CB-1:0] wa_ch = wa[CB+2:3];
+`ifdef DSPP_WIDE
+	wire         wa_fifo = wa[9:8] == 2'b11 && wa[2:0] < 3'd6;
+`else
+	wire         wa_fifo = wa[9:7] == 3'b110;
+`endif
 	wire [16:0]  osc_sum = {1'b0, osc_phase} + {1'b0, wv};
 	wire [3:0]   osc_want = 4'(osc_sum[16:15]);
 	wire [3:0]   wa_depth = depth[wa_ch];
@@ -319,7 +360,7 @@ module m2_dspp #(parameter logic FROZEN = 1'b0) (   // FROZEN: the counter and t
 
 	// a write that can fetch the next instruction in its own clock: not the FIFOs' places, whose writes do more, nor the PC, which moves,
 	// nor a frame that resets the DSP
-	wire         w_then_op = s == S_W && wa[9:7] != 3'b110 && wa != 10'h3ee && !(wa == 10'h3d7 && audlock);
+	wire         w_then_op = s == S_W && !wa_fifo && wa != 10'h3ee && !(wa == 10'h3d7 && audlock);
 	wire [9:0]   o_cur = o_v[o_i[2:0]][9:0];
 	wire         o_there = o_i < o_n;
 	wire         o_is_imm = o_there && o_imm[o_i[2:0]];
@@ -570,7 +611,7 @@ module m2_dspp #(parameter logic FROZEN = 1'b0) (   // FROZEN: the counter and t
 			S_W:
 			begin
 				s_n = S_OP;
-				if (wa[9:7] == 3'b110)
+				if (wa_fifo)
 					case (wa[2:0])
 						3'd2:   // the oscillator
 						begin
@@ -653,32 +694,98 @@ module m2_dspp #(parameter logic FROZEN = 1'b0) (   // FROZEN: the counter and t
 
 
 	// ---- DMA: into the FIFOs, a word of memory at a go ----------------------------------------------------------------
-	typedef enum logic [3:0] { D_IDLE, D_A0, D_A1, D_C, D_M, D_R, D_P, D_WA, D_WC, D_N0, D_N1, D_N2, D_N3, D_N4 } ds_t;
+	typedef enum logic [3:0] { D_IDLE, D_A0, D_A1, D_C, D_M, D_R, D_P, D_WA, D_WC, D_N0, D_N1, D_N2, D_N3, D_N4, D_OA, D_OW } ds_t;
 	ds_t         d;
-	logic [3:0]  dc;
+	logic [CB-1:0] dc;
 	logic [31:0] d_addr, d_cnt;
 	logic [63:0] d_w;
 	logic [2:0]  d_left;
 	logic        d_dirty;
 	logic        pick_v;
-	logic [3:0]  pick;
+	logic [CB-1:0] pick;
 	always_comb
 	begin
-		pick_v = 1'b0; pick = 4'd0;
-		for (int i = 0; i < 16; i++)
-			if (ch_enable[i] && depth[i] <= 4'd4) begin pick_v = 1'b1; pick = 4'(i); end
+		pick_v = 1'b0; pick = '0;
+		for (int i = 0; i < NCH; i++)
+			if (ch_enable[i] && (ODMA && ch_dir[i] ? depth[i] >= 4'd4 : depth[i] <= 4'd4)) begin pick_v = 1'b1; pick = CB'(i); end
 	end
 	// the host's commit of a channel's address and count takes two clocks, and goes first; the channel's round in hand is then dropped
+`ifdef DSPP_WIDE
+	wire         h_ctl = we && h_dma && a[9:7] == 3'b001;
+`else
 	wire         h_ctl = we && h_dma && a[9:7] == 3'b001 && !a[6];
+`endif
 	wire         h_cmt = h_ctl && wd[31];
 	logic        cmt2;
-	logic [5:0]  cmt_a;
+	logic [CB+1:0] cmt_a;
 	logic [31:0] cmt_c;
 	wire         r_host = h_cmt || cmt2;
 	wire [7:0]   d_byte = d_w[8 * d_addr[2:0] +: 8];
 	wire [15:0]  d_word = {d_w[16 * d_addr[2:1] +: 8], d_w[16 * d_addr[2:1] + 8 +: 8]};     // (big-endian, and on an even address)
-	wire [15:0]  d_sample = ch_8bit[dc] ? {d_byte, 8'h00} : d_word;
+	// SQXD: an 8-bit sample squared, exact, or a delta on the channel's previous sample when bit 0 is set,
+	// as 3DO's own model of the chip has it (dspp_simulator.c DecodeSQXD; MAME's dspp.cpp is the same): the seven high bits
+	// sign-extended, x |x| 2; a delta >> 2 (SquashSnd's square exact delta, shifted: SQS2, M2 only); the sum in 16 bits
+	// (SquashSnd: out-of-range values wrap). The previous sample is the channel's last SQXD one; none after a reset (0).
+	logic [15:0] d_prev;
+	wire         d_sq = SQXD && ch_sqxd[dc];
+	// sqtab: begin (generated by sim/dspp/make_sqtab.py)
+	// SQXD's square: the byte's seven high bits as a signed number t, then t |t| 2, in 16 bits. The byte's bit 0 doesn't
+	// change it. A table, not the absolute value, the square and the negate: it gives the same values with less logic
+	// between the DMA's word and the FIFO write (that path missed timing in a fit).
+	function automatic logic [15:0] sqxd_sq(input logic [6:0] i);
+		logic [15:0] q;
+		case (i)
+			7'd0: q = 16'h0000; 7'd1: q = 16'h0008; 7'd2: q = 16'h0020; 7'd3: q = 16'h0048; 7'd4: q = 16'h0080; 7'd5: q = 16'h00C8;
+			7'd6: q = 16'h0120; 7'd7: q = 16'h0188; 7'd8: q = 16'h0200; 7'd9: q = 16'h0288; 7'd10: q = 16'h0320; 7'd11: q = 16'h03C8;
+			7'd12: q = 16'h0480; 7'd13: q = 16'h0548; 7'd14: q = 16'h0620; 7'd15: q = 16'h0708; 7'd16: q = 16'h0800; 7'd17: q = 16'h0908;
+			7'd18: q = 16'h0A20; 7'd19: q = 16'h0B48; 7'd20: q = 16'h0C80; 7'd21: q = 16'h0DC8; 7'd22: q = 16'h0F20; 7'd23: q = 16'h1088;
+			7'd24: q = 16'h1200; 7'd25: q = 16'h1388; 7'd26: q = 16'h1520; 7'd27: q = 16'h16C8; 7'd28: q = 16'h1880; 7'd29: q = 16'h1A48;
+			7'd30: q = 16'h1C20; 7'd31: q = 16'h1E08; 7'd32: q = 16'h2000; 7'd33: q = 16'h2208; 7'd34: q = 16'h2420; 7'd35: q = 16'h2648;
+			7'd36: q = 16'h2880; 7'd37: q = 16'h2AC8; 7'd38: q = 16'h2D20; 7'd39: q = 16'h2F88; 7'd40: q = 16'h3200; 7'd41: q = 16'h3488;
+			7'd42: q = 16'h3720; 7'd43: q = 16'h39C8; 7'd44: q = 16'h3C80; 7'd45: q = 16'h3F48; 7'd46: q = 16'h4220; 7'd47: q = 16'h4508;
+			7'd48: q = 16'h4800; 7'd49: q = 16'h4B08; 7'd50: q = 16'h4E20; 7'd51: q = 16'h5148; 7'd52: q = 16'h5480; 7'd53: q = 16'h57C8;
+			7'd54: q = 16'h5B20; 7'd55: q = 16'h5E88; 7'd56: q = 16'h6200; 7'd57: q = 16'h6588; 7'd58: q = 16'h6920; 7'd59: q = 16'h6CC8;
+			7'd60: q = 16'h7080; 7'd61: q = 16'h7448; 7'd62: q = 16'h7820; 7'd63: q = 16'h7C08; 7'd64: q = 16'h8000; 7'd65: q = 16'h83F8;
+			7'd66: q = 16'h87E0; 7'd67: q = 16'h8BB8; 7'd68: q = 16'h8F80; 7'd69: q = 16'h9338; 7'd70: q = 16'h96E0; 7'd71: q = 16'h9A78;
+			7'd72: q = 16'h9E00; 7'd73: q = 16'hA178; 7'd74: q = 16'hA4E0; 7'd75: q = 16'hA838; 7'd76: q = 16'hAB80; 7'd77: q = 16'hAEB8;
+			7'd78: q = 16'hB1E0; 7'd79: q = 16'hB4F8; 7'd80: q = 16'hB800; 7'd81: q = 16'hBAF8; 7'd82: q = 16'hBDE0; 7'd83: q = 16'hC0B8;
+			7'd84: q = 16'hC380; 7'd85: q = 16'hC638; 7'd86: q = 16'hC8E0; 7'd87: q = 16'hCB78; 7'd88: q = 16'hCE00; 7'd89: q = 16'hD078;
+			7'd90: q = 16'hD2E0; 7'd91: q = 16'hD538; 7'd92: q = 16'hD780; 7'd93: q = 16'hD9B8; 7'd94: q = 16'hDBE0; 7'd95: q = 16'hDDF8;
+			7'd96: q = 16'hE000; 7'd97: q = 16'hE1F8; 7'd98: q = 16'hE3E0; 7'd99: q = 16'hE5B8; 7'd100: q = 16'hE780; 7'd101: q = 16'hE938;
+			7'd102: q = 16'hEAE0; 7'd103: q = 16'hEC78; 7'd104: q = 16'hEE00; 7'd105: q = 16'hEF78; 7'd106: q = 16'hF0E0; 7'd107: q = 16'hF238;
+			7'd108: q = 16'hF380; 7'd109: q = 16'hF4B8; 7'd110: q = 16'hF5E0; 7'd111: q = 16'hF6F8; 7'd112: q = 16'hF800; 7'd113: q = 16'hF8F8;
+			7'd114: q = 16'hF9E0; 7'd115: q = 16'hFAB8; 7'd116: q = 16'hFB80; 7'd117: q = 16'hFC38; 7'd118: q = 16'hFCE0; 7'd119: q = 16'hFD78;
+			7'd120: q = 16'hFE00; 7'd121: q = 16'hFE78; 7'd122: q = 16'hFEE0; 7'd123: q = 16'hFF38; 7'd124: q = 16'hFF80; 7'd125: q = 16'hFFB8;
+			7'd126: q = 16'hFFE0; 7'd127: q = 16'hFFF8;
+			default: q = 16'h0000;
+		endcase
+		return q;
+	endfunction
+	// sqtab: end
+	wire [15:0]  sq_e = sqxd_sq(d_byte[7:1]);
+	wire [15:0]  sq_out = d_byte[0] ? 16'($signed(sq_e) >>> 2) + d_prev : sq_e;
+	wire [15:0]  d_sample = ch_8bit[dc] ? (d_sq ? sq_out : {d_byte, 8'h00}) : d_word;
 	wire         dm_push = d == D_P && !p_fw && !d_dirty;
+	// each channel's previous SQXD sample, in a small memory: read for the channel picked (in D_IDLE, ready in D_A0), held in
+	// d_prev through its round, written at each of its pushes
+	logic [15:0] sq_q;
+	logic [NCH-1:0] sq_valid;
+	ppc_ram_s #(.W(16), .AW(CB)) sqprev (.clk, .we(dm_push && d_sq), .wa(dc), .wd(d_sample), .ra(d == D_IDLE ? pick : dc), .rd(sq_q));
+	// DMA out of a FIFO, as MAME's dspp.cpp and 3DO's dspp_simulator.c (dspsServiceOutputFDMA): a channel
+	// whose direction bit is set is served when its FIFO holds 4 samples or more (the highest such channel first, as the input
+	// ones), up to 4 samples of its count a turn, the oldest first, each as two bytes, high first, at the address (the
+	// address goes up 2 a sample, the count down 1). The FIFO's oldest is read from a copy of the FIFO memory, with every
+	// write of the other; the program's own pushes go on meanwhile (each waits a clock for the other's). A sample at an odd
+	// address in a word's last byte loses its low byte (the OS's buffers are aligned).
+	wire         d_dir = ODMA && ch_dir[dc];
+	logic [15:0] fo_q, d_ow;
+	ppc_ram_s #(.W(16), .AW(CB+4)) fifo_o (.clk, .we(f_we && ODMA), .wa(f_wa), .wd(f_wd), .ra({dc, 1'b0, dspi[dc] - 3'(depth[dc])}), .rd(fo_q));
+	logic        d_ol;              // (the oldest sample read: fo_q is it, in the clock after D_OA's)
+	wire         dm_pull = d == D_OA && !d_ol && !p_fw && !d_dirty;
+	assign mw_we = d == D_OW;
+	assign mw_a = d_addr[31:3];
+	assign mw_wd = 64'({d_ow[7:0], d_ow[15:8]}) << (8 * d_addr[2:0]);
+	assign mw_be = 8'b11 << d_addr[2:0];
 	wire         d_8 = ch_8bit[dc];
 	wire [3:0]   d_room = d_8 ? 4'd8 - 4'(d_addr[2:0]) : 4'd4 - 4'(d_addr[2:1]);
 	wire         d_cnt_big = d_cnt[31] || d_cnt >= 32'd4;
@@ -695,7 +802,7 @@ module m2_dspp #(parameter logic FROZEN = 1'b0) (   // FROZEN: the counter and t
 		r_we = r_host || (!d_dirty && (d == D_WA || d == D_WC || d == D_N3 || d == D_N4));
 		r_wa = {dc, 2'b00}; r_wd = d_addr;
 		if (d == D_WC || d == D_N4) begin r_wa = {dc, 2'b01}; r_wd = d_cnt; end
-		if (r_host) begin r_wa = h_cmt ? {a[5:2], a[1], 1'b0} : cmt_a; r_wd = h_cmt ? (a[1] ? sh_na : sh_ca) : cmt_c; end
+		if (r_host) begin r_wa = h_cmt ? {a[CB+1:2], a[1], 1'b0} : cmt_a; r_wd = h_cmt ? (a[1] ? sh_na : sh_ca) : cmt_c; end
 		case (d)
 			D_IDLE, D_A0: r_ra = {d == D_IDLE ? pick : dc, 2'b00};
 			D_A1: r_ra = {dc, 2'b01};
@@ -746,6 +853,7 @@ module m2_dspp #(parameter logic FROZEN = 1'b0) (   // FROZEN: the counter and t
 		if (push_ev) dspi[wa_ch] <= dspi[wa_ch] + 3'd1;
 		if (pop_ev) dspi[pop_ch] <= dspi[pop_ch] + 3'(pop_k);
 		if (dm_push) depth[dc] <= depth[dc] + 4'd1;     // (it waits for the FIFO's write port, so never with the program's)
+		if (dm_pull) depth[dc] <= depth[dc] - 4'd1;     // (so does this, for the program's pushes)
 		if (pop_ev) depth[pop_ch] <= depth[pop_ch] - 4'(pop_k);
 		if (push_ev) depth[wa_ch] <= depth[wa_ch] + 4'd1;
 
@@ -769,7 +877,9 @@ module m2_dspp #(parameter logic FROZEN = 1'b0) (   // FROZEN: the counter and t
 		if (dac_tick && o_count != 3'd0) begin dac_l <= o_q[15:0]; dac_r <= o_q[31:16]; end
 
 		// ---- the host's registers
-		if (w_frame)
+		// (the frame counters and the timer run on the DAC's 44.1 kHz clock, not the program's 0x3D7 pushes: the audio folio's
+		// GetAudioTime's documentation: the time comes from the audio DAC's 44,100 Hz clock; folios/audio/audio_timer.c)
+		if (dac_tick)
 		begin
 			up_time <= up_time + 32'd1;
 			duration <= duration - 16'd1;
@@ -781,17 +891,23 @@ module m2_dspp #(parameter logic FROZEN = 1'b0) (   // FROZEN: the counter and t
 				15'h4004: partial_int <= partial_int & ~(wd & ~32'h0000000b);
 				15'h4008: int_enable <= int_enable | wd;
 				15'h400c: int_enable <= int_enable & ~wd;
-				15'h4010: dmanext_int <= dmanext_int | wd[15:0];
-				15'h4014: dmanext_int <= dmanext_int & ~wd[15:0];
-				15'h4018: dmanext_en <= dmanext_en | wd[15:0];
-				15'h4030: underover_int <= underover_int | wd[15:0];
-				15'h4034: underover_int <= underover_int & ~wd[15:0];
-				15'h6000: ch_enable <= ch_enable | wd[15:0];
-				15'h6004: ch_enable <= ch_enable & ~wd[15:0];
-				15'h6010: ch_8bit <= ch_8bit | wd[15:0];
-				15'h6014: ch_8bit <= ch_8bit & ~wd[15:0];
+				15'h4010: dmanext_int <= dmanext_int | wd[NCH-1:0];
+				15'h4014: dmanext_int <= dmanext_int & ~wd[NCH-1:0];
+				15'h4018: dmanext_en <= dmanext_en | wd[NCH-1:0];
+				15'h4030: underover_int <= underover_int | wd[NCH-1:0];
+				15'h4034: underover_int <= underover_int & ~wd[NCH-1:0];
+				15'h6000: ch_enable <= ch_enable | wd[NCH-1:0];
+				15'h6004: ch_enable <= ch_enable & ~wd[NCH-1:0];
+				15'h6010: ch_8bit <= ch_8bit | wd[NCH-1:0];
+				15'h6014: ch_8bit <= ch_8bit & ~wd[NCH-1:0];
+`ifdef DSPP_WIDE
+				15'h6018: ch_sqxd <= ch_sqxd | wd[NCH-1:0];
+				15'h601c: ch_sqxd <= ch_sqxd & ~wd[NCH-1:0];
+				15'h6008: ch_dir <= ch_dir | wd[NCH-1:0];
+				15'h600c: ch_dir <= ch_dir & ~wd[NCH-1:0];
+`endif
 				15'h6030:
-					for (int i = 0; i < 16; i++)
+					for (int i = 0; i < NCH; i++)
 						if (wd[i]) begin dspi[i] <= 3'd0; depth[i] <= 4'd0; end
 				15'h6040: duration <= wd[15:0];
 				15'h6044: up_time <= wd;
@@ -807,28 +923,30 @@ module m2_dspp #(parameter logic FROZEN = 1'b0) (   // FROZEN: the counter and t
 			endcase
 		// (after the host's, so that neither is lost)
 		if (w_do && w_a == 10'h3e6) partial_int[31:16] <= (we && !h_code && !h_data && !h_dma && h_off == 15'h4004 ? partial_int[31:16] & ~wd[31:16] : partial_int[31:16]) | w_v;
-		if (w_frame && duration == 16'h0) partial_int[8] <= 1'b1;
+		if (dac_tick && duration == 16'h0) partial_int[8] <= 1'b1;
 		if (h_ctl)
 		begin
-			if (wd[16]) next_valid[a[5:2]] <= wd[0];
-			if (wd[17]) go_forever[a[5:2]] <= wd[1];
-			if (wd[18]) dmanext_en[a[5:2]] <= wd[2];
+			if (wd[16]) next_valid[a[CB+1:2]] <= wd[0];
+			if (wd[17]) go_forever[a[CB+1:2]] <= wd[1];
+			if (wd[18]) dmanext_en[a[CB+1:2]] <= wd[2];
 		end
 		cmt2 <= h_cmt;
-		cmt_a <= {a[5:2], a[1], 1'b1};
+		cmt_a <= {a[CB+1:2], a[1], 1'b1};
 		cmt_c <= a[1] ? sh_nc : sh_cc;
 
 		// ---- DMA
-		if (h_cmt && !a[1] && a[5:2] == dc) d_dirty <= 1'b1;
+		if (h_cmt && !a[1] && a[CB+1:2] == dc) d_dirty <= 1'b1;
 		if (d == D_IDLE) d_dirty <= 1'b0;
 		case (d)
 			D_IDLE: if (pick_v && !r_host) begin dc <= pick; d <= D_A0; end
-			D_A0: d <= D_A1;
+			D_A0: begin d <= D_A1; d_prev <= sq_valid[dc] ? sq_q : 16'h0; end
 			D_A1: begin d_addr <= r_q; d <= D_C; end
 			D_C:
 			begin
 				d_cnt <= r_q;
-				d <= r_q == 32'h0 ? D_IDLE : D_M;
+				d <= r_q == 32'h0 ? D_IDLE : d_dir ? D_OA : D_M;
+				d_left <= r_q[31] || r_q >= 32'd4 ? 3'd4 : r_q[2:0];   // (out: up to 4 samples a turn)
+				d_ol <= 1'b0;
 			end
 			D_M:
 			begin
@@ -840,10 +958,23 @@ module m2_dspp #(parameter logic FROZEN = 1'b0) (   // FROZEN: the counter and t
 				if (d_dirty) d <= D_IDLE;
 				else if (dm_push)
 				begin
+					if (d_sq) begin d_prev <= d_sample; sq_valid[dc] <= 1'b1; end
 					d_addr <= d_addr + (d_8 ? 32'd1 : 32'd2);
 					d_cnt <= d_cnt - 32'd1;
 					d_left <= d_left - 3'd1;
 					if (d_left == 3'd1) d <= D_WA;
+				end
+			D_OA:
+				if (d_dirty) d <= D_IDLE;
+				else if (d_ol) begin d_ow <= fo_q; d_ol <= 1'b0; d <= D_OW; end
+				else if (dm_pull) d_ol <= 1'b1;
+			D_OW:
+				if (mw_taken)
+				begin
+					d_addr <= d_addr + 32'd2;
+					d_cnt <= d_cnt - 32'd1;
+					d_left <= d_left - 3'd1;
+					d <= d_left == 3'd1 ? D_WA : D_OA;
 				end
 			D_WA: if (d_dirty) d <= D_IDLE; else if (!r_host) d <= D_WC;
 			D_WC:
@@ -883,13 +1014,14 @@ module m2_dspp #(parameter logic FROZEN = 1'b0) (   // FROZEN: the counter and t
 		begin
 			d <= D_IDLE; d_dirty <= 1'b0; cmt2 <= 1'b0;
 			gwilling <= 1'b0; int_enable <= 32'h0;
-			ch_enable <= 16'h0; ch_8bit <= 16'h0; dmanext_int <= 16'h0; dmanext_en <= 16'h0; underover_int <= 16'h0;
-			next_valid <= 16'h0; go_forever <= 16'h0;
+			ch_enable <= '0; ch_8bit <= '0; dmanext_int <= '0; dmanext_en <= '0; underover_int <= '0; ch_sqxd <= '0; sq_valid <= '0;
+			ch_dir <= NCH'(32'h000f0000);    // (MAME's: channels 16-19 out; the OS sets each channel's as it takes it)
+			next_valid <= '0; go_forever <= '0;
 			duration <= 16'h0; up_time <= 32'h0;
 			tclock <= 16'h0; noise <= 16'hace1; osc_phase <= 16'h0; last_osc <= 2'd0;
 			f_c <= 1'b0; f_z <= 1'b0; f_n <= 1'b0; f_v <= 1'b0; f_x <= 1'b0; acc <= 20'h0;
 			dac_l <= 16'h0; dac_r <= 16'h0;
-			for (int i = 0; i < 16; i++) begin dspi[i] <= 3'd0; depth[i] <= 4'd0; end
+			for (int i = 0; i < NCH; i++) begin dspi[i] <= 3'd0; depth[i] <= 4'd0; end
 		end
 	end
 
@@ -916,8 +1048,13 @@ module m2_dspp #(parameter logic FROZEN = 1'b0) (   // FROZEN: the counter and t
 		end
 		else if (h_dma)
 		begin
+`ifdef DSPP_WIDE
+			if (a[9:7] == 3'b000) rd = hr_q;
+			else if (a[9:7] == 3'b001) rd = {30'h0, go_forever[a[CB+1:2]], next_valid[a[CB+1:2]]};
+`else
 			if (a[9:7] == 3'b000 && !a[6]) rd = hr_q;
-			else if (a[9:7] == 3'b001 && !a[6]) rd = {30'h0, go_forever[a[5:2]], next_valid[a[5:2]]};
+			else if (a[9:7] == 3'b001 && !a[6]) rd = {30'h0, go_forever[a[CB+1:2]], next_valid[a[CB+1:2]]};
+`endif
 		end
 		else
 			case (h_off)
@@ -928,6 +1065,10 @@ module m2_dspp #(parameter logic FROZEN = 1'b0) (   // FROZEN: the counter and t
 				15'h4030, 15'h4034: rd = 32'(underover_int);
 				15'h6000, 15'h6004: rd = 32'(ch_enable);
 				15'h6010, 15'h6014: rd = 32'(ch_8bit);
+`ifdef DSPP_WIDE
+				15'h6018, 15'h601c: rd = 32'(ch_sqxd);
+				15'h6008, 15'h600c: rd = 32'(ch_dir);
+`endif
 				15'h6040: rd = 32'(duration);
 				15'h6044: rd = up_time;
 				15'h6070: rd = 32'(gwilling);

@@ -256,6 +256,11 @@ module m2_boot #(
 	logic [31:3] dma_a;
 	logic [63:0] dma_wd;
 	logic [7:0]  dma_be;
+	// the CDE's own DMA (it shares the bus's DMA port with the audio DSP's DMA out of a FIFO: below)
+	logic        cde_dma_rd, cde_dma_we, cde_dma_busy;
+	logic [31:3] cde_dma_a;
+	logic [63:0] cde_dma_wd;
+	logic [7:0]  cde_dma_be;
 
 	logic [2:0]  q_own [0:11];
 	logic [3:0]  q_n;
@@ -265,6 +270,13 @@ module m2_boot #(
 	logic [31:3] ata_m_a;
 	logic        dsp_m_rd, dsp_m_busy, dsp_m_ready;
 	logic [31:3] dsp_m_a;
+	// (the audio DSP's DMA out of a FIFO, on the bus's DMA port below; every build)
+	// verilator lint_off UNUSEDSIGNAL
+	logic        dw_we, dw_taken;
+	logic [31:3] dw_a;
+	logic [63:0] dw_wd;
+	logic [7:0]  dw_be;
+	// verilator lint_on UNUSEDSIGNAL
 	logic        mpg_m_rd;
 	// verilator lint_off UNUSEDSIGNAL
 	logic        mpg_m_busy, mpg_m_ready;   // (not used in a build without MPEG_CTL)
@@ -481,10 +493,21 @@ module m2_boot #(
 		.clk, .rst,
 		.a(u_pa[15:2]), .we(u_req && u_we && u_cde), .wd(u_wdata[31:0]), .rd(cde_rd),
 		.soft_rst, .intr(cde_int),
-		.dma_rd, .dma_we, .dma_a, .dma_wd, .dma_be, .dma_busy, .dma_ready, .dma_dout(ddr_dout),
+		.dma_rd(cde_dma_rd), .dma_we(cde_dma_we), .dma_a(cde_dma_a), .dma_wd(cde_dma_wd), .dma_be(cde_dma_be),
+		.dma_busy(cde_dma_busy), .dma_ready, .dma_dout(ddr_dout),
 		.ata_rd(cd_rd), .ata_valid(cd_valid), .ata_d(cd_d)
 	);
 	// verilator lint_on PINCONNECTEMPTY
+	// The bus's DMA port: the CDE's DMA, then the audio DSP's DMA out of a FIFO (the chip's)
+	wire         cde_go = cde_dma_rd || cde_dma_we;
+	wire         dw_go = dw_we && !cde_go && !rst;
+	assign dw_taken = dw_go && !dma_busy;
+	assign dma_rd = cde_dma_rd;
+	assign dma_we = cde_go ? cde_dma_we : dw_go;
+	assign dma_a  = cde_go ? cde_dma_a : dw_a;
+	assign dma_wd = cde_go ? cde_dma_wd : dw_wd;
+	assign dma_be = cde_go ? cde_dma_be : dw_be;
+	assign cde_dma_busy = dma_busy;
 	m2_vdu vdu
 	(
 		.clk, .rst, .arc,
@@ -541,11 +564,17 @@ module m2_boot #(
 	wire         dac_tick = dac_n == 11'd1511 && !hold;
 	wire         dac_half = dac_n == 11'd755 && !hold;
 	always_ff @(posedge clk) dac_n <= rst || dac_tick ? 11'd0 : hold ? dac_n : dac_n + 11'd1;
+`ifdef DSPP_FAST
+	// (the audio DSP that takes a code word a clock, as the chip; same ports)
+	m2_dspp_fast dsp
+`else
 	m2_dspp dsp
+`endif
 	(
 		.clk, .rst,
 		.pre_a(c_u_pa[n_s][11:2]), .a(u_pa[15:2]), .we(u_req && u_we && u_dsp), .wd(u_wdata[31:0]), .rd(dsp_rd), .intr(dsp_int),
 		.m_rd(dsp_m_rd), .m_a(dsp_m_a), .m_busy(dsp_m_busy), .m_ready(dsp_m_ready), .m_dout(ddr_dout),
+		.mw_we(dw_we), .mw_a(dw_a), .mw_wd(dw_wd), .mw_be(dw_be), .mw_taken(dw_taken),
 		.dac_tick, .dac_l, .dac_r
 	);
 	logic        cd_play, cd_stop, cd_playing, cd_finished, cd_paused;

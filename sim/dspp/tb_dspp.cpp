@@ -11,13 +11,19 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <map>
 #include <vector>
 using std::vector;
 
 static Vm2_dspp *t;
 static uint64_t clocks;
+#ifndef TB_NCH
+#define TB_NCH 16       // the DSP's channels: 16, or 32 (the chip's, -DTB_NCH=32)
+#endif
 static uint32_t rnd = 12345;
 static uint32_t rn() { rnd = rnd * 1103515245 + 12345; return rnd >> 8; }
+// a channel for a generated push or oscillator write (16 channels: as before, 0-2; 32: some of 16 and up too)
+static int rch() { if (TB_NCH == 32) { static const int cs[6] = {0, 1, 2, 16, 17, 30}; return cs[rn() % 6]; } return int(rn() % 3); }
 #define R t->rootp
 
 // ---- memory for DMA
@@ -59,21 +65,26 @@ static void reset()
 static int tr_a = -1, tr_p = -1; static bool tr_on;
 // ---- MAME's
 struct M {
+	// a FIFO's / oscillator's place: 0x300 + 8 x channel, offsets 0-5 (with 32 channels the I/O registers sit at 6 and 7, MAME's map)
+	static bool fifo_a(uint32_t a) { return TB_NCH == 32 ? a >= 0x300 && (a & 7) < 6 : a >= 0x300 && a < 0x380; }
 	uint16_t code[1024], data[1024];
 	uint32_t pc, stack[4], sp, rbase[4]; int32_t acc; uint32_t tclock;
 	bool c, z, n, v, x; bool audlock; int32_t wb;
 	uint16_t outs[8], ofifo[8]; uint32_t ostart, ocount;
-	struct { uint16_t fifo[8]; uint32_t dspi, depth; uint16_t prev; } ch[16];
-	uint32_t phase, freq, last; uint32_t partial; uint32_t time; uint16_t dur;
+	struct { uint16_t fifo[8]; uint32_t dspi, depth; uint16_t prev; } ch[TB_NCH];
+	uint32_t phase, freq, last; uint32_t partial; uint32_t time; uint16_t dur; uint32_t frames;
 	struct { int32_t value; int32_t addr; } o[8]; uint32_t opi; uint16_t op;
 	uint32_t underover, lA, lB, lM;
+	// a DAC tick: the frame up / down counters (0x6044 / 0x6040) and the timer interrupt, as rtl/m2_dspp.sv (the audio folio's
+	// GetAudioTime's documentation: the time comes from the audio DAC's 44,100 Hz clock)
+	void dac() { time++; if (--dur == 0xffff) partial |= 0x100; }
 	void dev_reset() { pc = 0; sp = 0; ostart = 0; ocount = 0; audlock = 0; wb = -2; rbase[0] = 0; rbase[1] = 4; rbase[2] = 8; rbase[3] = 12; partial = 0; }
 	uint16_t pop(int c_) { auto &d = ch[c_]; if (d.depth) { uint16_t q = d.fifo[d.dspi]; d.dspi = (d.dspi + 1) & 7; d.depth--; d.prev = q; return q; } underover |= 1u << c_; return d.prev; }
 	uint16_t rd(uint32_t a)
 	{
 		a &= 0x3ff;
 		if (a < 0x2e0) return data[a];
-		if (a >= 0x300 && a < 0x380)
+		if (fifo_a(a))
 		{
 			auto &d = ch[(a - 0x300) / 8];
 			switch (a & 7) {
@@ -93,7 +104,7 @@ struct M {
 		a &= 0x3ff;
 		if (a < 0x2e0) { if (int(a) == tr_a && tr_on) printf("MAME write %03X = %04X, op %04X\n", a, q, op); data[a] = q; return; }
 		if (a <= 0x2e7) { outs[a - 0x2e0] = q; return; }
-		if (a >= 0x300 && a < 0x380)
+		if (fifo_a(a))
 		{
 			int c_ = (a - 0x300) / 8; auto &d = ch[c_];
 			switch (a & 7) {
@@ -110,7 +121,7 @@ struct M {
 					uint32_t e = (ostart + ocount) & 7;
 					if (ocount == 8) ostart = (ostart + 2) & 7; else ocount += 2;
 					ofifo[e] = outs[0]; ofifo[(e + 1) & 7] = outs[1];
-					time++; if (--dur == 0xffff) partial |= 0x100;
+					frames++;       // (the frame counters and the timer step on the DAC's clock, dac() below, not here)
 					if (audlock) dev_reset();
 				}
 				break;
@@ -296,7 +307,7 @@ static void run_random(int prog, long n)
 	m.dev_reset();
 	for (int i = 0; i < 4; i++) m.stack[i] = R->m2_dspp__DOT__stack[i];     // (an RTS on nothing: a fatal error in MAME, its stack's top here)
 	m.outs[0] = R->m2_dspp__DOT__out0; m.outs[1] = R->m2_dspp__DOT__out1;
-	for (int i = 0; i < 16; i++)    // (a reset doesn't touch the FIFOs' words: nor MAME's)
+	for (int i = 0; i < TB_NCH; i++)    // (a reset doesn't touch the FIFOs' words: nor MAME's)
 	{
 		for (int j = 0; j < 8; j++) m.ch[i].fifo[j] = R->m2_dspp__DOT__fifo__DOT__mem[i * 16 + j];
 		m.ch[i].prev = R->m2_dspp__DOT__fifo__DOT__mem[i * 16 + 8];
@@ -312,7 +323,8 @@ static void run_random(int prog, long n)
 			case 4:
 			{
 				static const uint16_t a[] = {0x300, 0x301, 0x302, 0x303, 0x304, 0x305, 0x31a, 0x31c, 0x3df, 0x3de, 0x2e0, 0x2e1, 0x3d7, 0x3f6, 0x3e6};
-				w = 0x8000 | a[rn() % 15];
+				static const uint16_t a32[] = {0x380, 0x381, 0x384, 0x385, 0x38a, 0x3a4, 0x3cd, 0x3f4, 0x3f5, 0x3ee, 0x3f7};
+				w = 0x8000 | (TB_NCH == 32 && rn() % 2 ? a32[rn() % 11] : a[rn() % 15]);
 				break;
 			}
 			case 5: w = 0x9800 | (rn() & 0x3ff); break;                 // MOVED
@@ -320,8 +332,8 @@ static void run_random(int prog, long n)
 		}
 		if ((w & 0xfc00) == 0x8000 && ((w >> 7) & 7) == 7) w ^= 0x80;   // no SLEEP: it would end the test
 		if (i > 0 && rn() % 16 == 0) { m.code[i - 1] = 0x9bd7; hw((i - 1) * 4, 0x9bd7); w = 0xc001; }       // a frame
-		if (i > 0 && rn() % 16 == 0) { uint16_t q = 0x9800 | (0x300 + (rn() % 3) * 8 + 4); m.code[i - 1] = q; hw((i - 1) * 4, q); w = 0xc000 | (rn() & 0x3fff); }   // a push
-		if (i > 0 && rn() % 32 == 0) { uint16_t q = 0x9800 | (0x300 + (rn() % 3) * 8 + 2); m.code[i - 1] = q; hw((i - 1) * 4, q); w = 0xc000 | (rn() & 0x3fff); }   // the oscillator
+		if (i > 0 && rn() % 16 == 0) { uint16_t q = 0x9800 | (0x300 + rch() * 8 + 4); m.code[i - 1] = q; hw((i - 1) * 4, q); w = 0xc000 | (rn() & 0x3fff); }   // a push
+		if (i > 0 && rn() % 32 == 0) { uint16_t q = 0x9800 | (0x300 + rch() * 8 + 2); m.code[i - 1] = q; hw((i - 1) * 4, q); w = 0xc000 | (rn() & 0x3fff); }   // the oscillator
 		m.code[i] = w;
 		hw(i * 4, w);
 	}
@@ -363,7 +375,7 @@ static void run_random(int prog, long n)
 			if (bool(R->m2_dspp__DOT__wb_v) != (m.wb >= 0)) fail("wb", R->m2_dspp__DOT__wb_v, m.wb, prog, ins);
 			if (m.wb >= 0 && R->m2_dspp__DOT__wb_a != uint32_t(m.wb)) fail("wb a", R->m2_dspp__DOT__wb_a, m.wb, prog, ins);
 			if (R->m2_dspp__DOT__osc_phase != (m.phase & 0xffff)) fail("phase", R->m2_dspp__DOT__osc_phase, m.phase, prog, ins);
-			for (int i = 0; i < 16; i++)
+			for (int i = 0; i < TB_NCH; i++)
 			{
 				if (R->m2_dspp__DOT__depth[i] != m.ch[i].depth) fail("depth", R->m2_dspp__DOT__depth[i], m.ch[i].depth, prog, ins);
 				if (R->m2_dspp__DOT__dspi[i] != m.ch[i].dspi) fail("dspi", R->m2_dspp__DOT__dspi[i], m.ch[i].dspi, prog, ins);
@@ -376,13 +388,14 @@ static void run_random(int prog, long n)
 				t->dac_tick = 1; want_dac = true;
 				l = m.ofifo[m.ostart]; r = m.ofifo[(m.ostart + 1) & 7];
 				m.ostart = (m.ostart + 2) & 7; m.ocount -= 2;
+				m.dac();
 			}
 			const uint32_t x_oc = m.ocount, x_pi = m.partial, x_tm = m.time;
-			uint32_t t0 = m.time, pc0 = m.pc, wb0 = m.wb >= 0;
+			uint32_t t0 = m.frames, pc0 = m.pc, wb0 = m.wb >= 0;
 			uint16_t w0 = m.code[m.pc];
-			uint32_t d0[16]; for (int i = 0; i < 16; i++) d0[i] = m.ch[i].depth;
+			uint32_t d0[TB_NCH]; for (int i = 0; i < TB_NCH; i++) d0[i] = m.ch[i].depth;
 			m.step();
-			frame_last = m.time != t0;
+			frame_last = m.frames != t0;
 			if (wthen && t0 != last_t) frame_clock = clocks;
 			last_t = t0;
 			ins++;
@@ -395,7 +408,7 @@ static void run_random(int prog, long n)
 			}
 			else if (((w0 >> 13) & 3) == 0 && ((w0 >> 10) & 7) >= 4 && ((w0 >> 10) & 7) != 5) c_move++;
 			else { c_ctl++; if (m.pc != ((pc0 + 1) & 0x3ff)) c_taken++; }
-			for (int i = 0; i < 16; i++) { if (m.ch[i].depth < d0[i]) c_pop++; if (m.ch[i].depth > d0[i]) c_push++; }
+			for (int i = 0; i < TB_NCH; i++) { if (m.ch[i].depth < d0[i]) c_pop++; if (m.ch[i].depth > d0[i]) c_push++; }
 			if (frame_last) c_frame++;
 			if (m.pc == pc0 && w0 == m.code[pc0] && (w0 & 0xfc00) == 0x8000 && ((w0 >> 7) & 7) == 7) { c_sleepstop++; ins = n; }
 			if (ins >= n) { t->pre_a = t->a = 0x6070 >> 2; t->we = 1; t->wd = 0; }     // (stopped now: this is the last it starts)
@@ -440,13 +453,23 @@ static uint16_t smp(uint32_t a, bool b8)
 	uint32_t k = uint32_t(ram.size()) - 1;
 	return b8 ? ram[a & k] << 8 : ram[a & k] << 8 | ram[(a + 1) & k];
 }
-static void dma_case(int cs, int ch, bool b8, uint32_t a1, uint32_t n1, uint32_t a2, uint32_t n2, bool forever)
+// SQXD, as 3DO's own model of the chip (M2 3.0 libs/dspptouch/dspp_simulator.c DecodeSQXD)
+static int32_t decode_sqxd(int8_t coded, int32_t prev)
+{
+	int32_t t = int8_t(coded & 0xfe);
+	int32_t x = (t * (t < 0 ? -t : t)) << 1;
+	int32_t out = (coded & 1) ? (x >> 2) + prev : x;
+	return out & 0xffff;
+}
+static void dma_case(int cs, int ch, bool b8, uint32_t a1, uint32_t n1, uint32_t a2, uint32_t n2, bool forever, bool sq = false)
 {
 	reset();
 	lat_max = 1 + rn() % 40;
 	mq.clear();
 	asm_pop(ch);
 	hw(b8 ? 0x6010 : 0x6014, 1u << ch);
+	if (sq) hw(0x6018, 1u << ch);
+	if (TB_NCH == 32) hw(0x600c, 1u << ch);   // (into the DSP: channels 16-19 are out from the reset; the OS clears it, dsphClearInputFIFO)
 	hw(0x5000 + ch * 16 + 0, a1); hw(0x5000 + ch * 16 + 4, n1);
 	hw(0x5200 + ch * 16, 0x80000000);
 	if (n2)
@@ -462,6 +485,17 @@ static void dma_case(int cs, int ch, bool b8, uint32_t a1, uint32_t n1, uint32_t
 	for (uint32_t i = 0; i < n1; i++) want.push_back(smp(a1 + i * sz, b8));
 	for (int k = 0; k < (forever ? 3 : 1); k++)
 		for (uint32_t i = 0; i < n2; i++) want.push_back(smp(a2 + i * sz, b8));
+	if (sq)     // (the bytes in the order they go, each on the one before)
+	{
+		int32_t prev = 0;
+		uint32_t k = uint32_t(ram.size()) - 1;
+		size_t j = 0;
+		auto put = [&](uint32_t a) { prev = decode_sqxd(int8_t(ram[a & k]), prev); want[j++] = uint16_t(prev); };
+		for (uint32_t i = 0; i < n1; i++) put(a1 + i);
+		for (int r = 0; r < (forever ? 3 : 1); r++)
+			for (uint32_t i = 0; i < n2; i++) put(a2 + i);
+		if (hr(0x6018) != (1u << ch)) { printf("FAIL dma case %d: SQXD reads %08X\n", cs, hr(0x6018)); errs++; }
+	}
 	size_t got = 0;
 	bool saw_int = false;
 	long c;
@@ -490,6 +524,76 @@ static void dma_case(int cs, int ch, bool b8, uint32_t a1, uint32_t n1, uint32_t
 	}
 	printf("dma case %d: %zu samples in %ld clocks, latency up to %d\n", cs, got, c, lat_max);
 	lat_max = 1;
+}
+
+// DMA out of a FIFO: a program pushes 16 known values into channel ch's FIFO (MOVE to its data place,
+// 0x300 + 8 x ch + 4), 8, then ~400 instructions of nothing for the DMA to empty it, then 8 more, then waits (JUMP to
+// itself); the DMA takes them to memory, two buffers (n1 + n2 = 16 samples), each sample its two bytes high first. The
+// writes are taken after a random wait; every byte written is checked, and nothing else written. set_dir: the host sets
+// the channel's direction (channels 16-19 are out from the reset)
+static void odma_case(int cs, int ch, bool set_dir, uint32_t a1, uint32_t n1, uint32_t a2, uint32_t n2)
+{
+	reset();
+	if (set_dir) hw(0x6008, 1u << ch);
+	if (!(hr(0x6008) & (1u << ch))) { printf("FAIL odma case %d: direction reads %08X\n", cs, hr(0x6008)); errs++; }
+	vector<uint16_t> v;
+	int pc = 0;
+	auto push = [&](uint16_t val) { hw(pc++ * 4, 0x9800 | (0x300 + ch * 8 + 4)); hw(pc++ * 4, 0xc000 | val); v.push_back(val); };
+	for (int i = 0; i < 8; i++) push(uint16_t(0x101 + i * 0x1f3 % 0xfff));
+	for (int i = 0; i < 400; i++) { hw(pc++ * 4, 0x9800 | 0x010); hw(pc++ * 4, 0xc000 | (i & 0xfff)); }
+	for (int i = 0; i < 8; i++) push(uint16_t(0x777 + i * 0x0d5 % 0xfff));
+	hw(pc * 4, 0x8400 | pc);
+	hw(0x5000 + ch * 16 + 0, a1); hw(0x5000 + ch * 16 + 4, n1);
+	hw(0x5200 + ch * 16, 0x80000000);
+	hw(0x5000 + ch * 16 + 8, a2); hw(0x5000 + ch * 16 + 12, n2);
+	hw(0x5208 + ch * 16, 0x80000000 | 0x00010000 | 1 | 0x00040000 | 4);
+	hw(0x4008, 1);
+	hw(0x6000, 1u << ch);
+	hw(0x6070, 1);
+	std::map<uint32_t, uint8_t> got;
+	int writes = 0, wait = 0;
+	bool saw_int = false;
+	long c;
+	for (c = 0; c < 400000 && writes < 16; c++)
+	{
+		t->eval();
+		t->mw_taken = 0;
+		if (t->mw_we)
+		{
+			if (wait == 0) wait = 1 + rn() % 30;
+			if (--wait == 0)
+			{
+				t->mw_taken = 1;
+				uint32_t a = uint32_t(t->mw_a) << 3;
+				for (int j = 0; j < 8; j++)
+					if ((t->mw_be >> j) & 1)
+					{
+						if (got.count(a + j)) { printf("FAIL odma case %d: byte %08X written twice\n", cs, a + j); errs++; }
+						got[a + j] = uint8_t(t->mw_wd >> (8 * j));
+					}
+				writes++;
+			}
+		}
+		tick();
+		if (t->intr) saw_int = true;
+	}
+	t->mw_taken = 0;
+	std::map<uint32_t, uint8_t> want;
+	for (uint32_t i = 0; i < n1 + n2; i++)
+	{
+		uint32_t a = i < n1 ? a1 + 2 * i : a2 + 2 * (i - n1);
+		want[a] = uint8_t(v[i] >> 8); want[a + 1] = uint8_t(v[i]);
+	}
+	if (writes != 16) { printf("FAIL odma case %d: %d writes of 16\n", cs, writes); errs++; }
+	for (auto &w : want)
+		if (!got.count(w.first)) { printf("FAIL odma case %d: byte %08X not written\n", cs, w.first); errs++; if (errs > 10) exit(1); }
+		else if (got[w.first] != w.second) { printf("FAIL odma case %d: byte %08X is %02X, wanted %02X\n", cs, w.first, got[w.first], w.second); errs++; if (errs > 10) exit(1); }
+	for (auto &g : got) if (!want.count(g.first)) { printf("FAIL odma case %d: byte %08X written, not wanted\n", cs, g.first); errs++; }
+	if (!saw_int) { printf("FAIL odma case %d: no interrupt\n", cs); errs++; }
+	for (int i = 0; i < 2000; i++) tick();
+	if (hr(0x6000) & (1u << ch)) { printf("FAIL odma case %d: still enabled\n", cs); errs++; }
+	if (hr(0x5000 + ch * 16) != a2 + 2 * n2) { printf("FAIL odma case %d: address %08X, wanted %08X\n", cs, hr(0x5000 + ch * 16), a2 + 2 * n2); errs++; }
+	printf("odma case %d: %d writes in %ld clocks, %zu bytes checked\n", cs, writes, c, want.size());
 }
 
 // a host's read and write of everything it can see, against the code just written
@@ -532,6 +636,22 @@ int main(int argc, char **argv)
 	dma_case(2, 15, true, 0x4003, 41, 0x5005, 11, false);
 	dma_case(3, 7, false, 0x6004, 3, 0x7000, 16, true);
 	dma_case(4, 1, true, 0x8000, 1, 0x9007, 1, false);
+	if (TB_NCH == 32)
+	{
+		// channels 16 and up: the host's registers at 0x5000 / 0x5200 + 16 x channel, bit 16+ of the masks
+		dma_case(5, 16, false, 0xa000, 40, 0xb002, 9, false);
+		dma_case(6, 23, true, 0xc001, 21, 0xd006, 7, true);
+		dma_case(7, 31, false, 0xe002, 13, 0, 0, false);
+		// SQXD samples: exact and delta bytes alike from random memory, the previous sample carried
+		// over rounds, into the next buffer and round again (go forever)
+		dma_case(8, 17, true, 0x10003, 57, 0x11000, 23, false, true);
+		dma_case(9, 4, true, 0x12001, 9, 0x13005, 30, true, true);
+		dma_case(10, 30, true, 0x14000, 200, 0, 0, false, true);
+		// DMA out of a FIFO: channel 16 (out from the reset), channel 5 (set out by the host); counts in 4s, as a
+		// channel is served only with 4 samples in its FIFO (a remainder stays until the program pushes more)
+		odma_case(0, 16, false, 0x20000, 8, 0x21006, 8);
+		odma_case(1, 5, true, 0x22002, 4, 0x23004, 12);
+	}
 	printf(errs ? "FAIL %d errors\n" : "PASS\n", errs);
 	return errs != 0;
 }
