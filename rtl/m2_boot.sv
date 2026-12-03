@@ -451,6 +451,8 @@ module m2_boot #(
 	wire         u_kio = u_pa[31:24] == 8'h37;
 	wire         u_ata = u_pa[31:24] == 8'h3f;
 	wire         u_te = u_pa[31:16] == 16'h0004;
+	// (0x000C0000-0x000FFFFF: reads of the TRAM, answered by the TE; writes as before. rtl/m2_te.sv, rule CPU-TRAM; every build)
+	wire         u_tram = u_bda && u_pa[19:18] == 2'b11;
 	wire         u_dsp = u_pa[31:16] == 16'h0006;
 `ifdef MPEG_CTL
 	wire         u_mpg = u_pa[31:16] == 16'h0008;
@@ -520,6 +522,7 @@ module m2_boot #(
 	(
 		.clk, .rst,
 		.a(u_pa[15:2]), .we(u_req && u_we && u_te), .wd(u_wdata[31:0]), .rd(te_rd),
+		.pre_a(c_u_pa[n_s][19:2]),
 		.intr(te_int),
 		.m_rd(te_m_rd), .m_we(te_m_we), .m_a(te_m_a), .m_wd(te_m_wd), .m_be(te_m_be), .m_busy(te_m_busy), .m_ready(te_m_ready), .m_dout(ddr_dout),
 `ifdef Z_SDRAM
@@ -764,7 +767,7 @@ module m2_boot #(
 			hit = s_hit != '0; k = s_k; w = 32'h0;
 			for (int i = 0; i < NS; i++) w = w | (s_hit[i] ? sv[i] : 32'h0);
 			if (u_cde) w = cde_rd;
-			if (u_te) w = te_rd;
+			if (u_te || u_tram) w = te_rd;
 			else if (u_dsp) w = dsp_rd;
 			else if (u_mpg) w = mpg_rd;
 			else if (u_bda) w = bda_rd;

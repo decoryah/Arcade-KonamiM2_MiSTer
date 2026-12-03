@@ -8,8 +8,8 @@
 //                 with the iterated colour
 //   destination   source and Z through write-back caches (te_cache), the blend, the discards, the writes; a list that stops flushes them
 //
-// The texture loads: MMDMA, PIPLOAD, compressed TEXLOAD (TE_COMPRESSED: Battle Tryst's and the console's), uncompressed TEXLOAD (TE_UNCOMPRESSED,
-// with TE_COMPRESSED: the console's; it uses the compressed load's reader and packer). A value that a span's
+// The texture loads: MMDMA, PIPLOAD, compressed TEXLOAD (TE_COMPRESSED: Battle Tryst's), uncompressed TEXLOAD (every
+// build; it uses the compressed load's reader and packer). A value that a span's
 // first pixel has made negative goes to the texture sums as if 0, where MAME's are unsigned.
 `default_nettype none
 
@@ -74,6 +74,9 @@ module m2_te (
 	input  logic        we,
 	input  logic [31:0] wd,
 	output logic [31:0] rd,
+	// (the address of the CPU's access coming up, a clock before a: the block RAMs the CPU reads are read with it;
+	// bits 19:16 0xC-0xF a read of the TRAM's addresses, 0x000C0000 +, else a's)
+	input  logic [19:2] pre_a,
 
 	output logic [4:0]  intr,           // the lines' levels: general, deferred, immediate, list end, window clip
 
@@ -134,11 +137,10 @@ module m2_te (
 `else
 	localparam bit TXCOMP = 1'b0;       // without TE_COMPRESSED a compressed TEXLOAD isn't decoded, as before there was a decoder
 `endif
-`ifdef TE_UNCOMPRESSED
-	localparam bit TXUNC = TXCOMP;      // uncompressed TEXLOADs (the console's: IronBlood, IMSA), on the compressed load's reader and packer
-`else
-	localparam bit TXUNC = 1'b0;        // (no title on the arcade boards uses one: their textures come by MMDMA)
-`endif
+	// uncompressed TEXLOADs, on the compressed load's reader and packer: every build (the chip has them;
+	// an emulator census of the arcade titles is no reason to leave them out). Without TE_COMPRESSED
+	// the reader and packer are built for them alone
+	localparam bit TXUNC = 1'b1;
 
 	typedef enum logic [6:0] {
 		I_STOP, I_WAIT, I_FLUSH, I_FETCH, I_REGS, I_REGW, I_AFTER, T_LOAD, T_MM,
@@ -149,7 +151,8 @@ module m2_te (
 		P_RUN
 	} st_t;
 	st_t         st;
-	assign busy = st != I_STOP;         // (also while it waits for IWP inside an instruction: I_WAIT)
+	logic        hg_fl, hg_fs;          // (rule DB-HANG, below: RSET ended a stopped walk; the caches' write-back for it, under way)
+	assign busy = st != I_STOP || hg_fl;   // (also while it waits for IWP inside an instruction: I_WAIT)
 
 	// ---- the registers --------------------------------------------------------------------------------------------------
 	logic [31:0] gc_master, gc_idata, gc_ddata, gc_dcntl, gc_iwp, gc_irp, gc_ien, gc_ist;
@@ -187,13 +190,94 @@ module m2_te (
 	wire  [1:0]  r_mode = r_a[12:11];
 	wire  [8:0]  r_reg = r_a[10:2];
 	wire  [31:0] ic_new = md(32'h0, r_d, r_mode);
+	// (the texture mapper: registers the spec marks RW take the data word as a direct write in every mode; those marked RWSC set /
+	// clear as a mask and take mode 01 (Reg# + 0x0800) as a direct write; the blender's set / clear stay masks and its mode 01 is
+	// ignored. Bulldog ASIC Specification (1995) 6.3.2.2 p23 / 6.5.3.1.5 p70 (mode 01 not a set or clear, ignored) refuted: FZ-35S settle5 SC / s2, settle6c
+	// 108 / 108: rules GC-SC, GC-M01)
+	wire  [1:0]  tm_m = r_mode == 2'd1 ? 2'd0 : r_mode;
+	// A list write to a supervisor register (§ in the Bulldog ASIC Specification (1995) 6.3.2's tables: TEMasterMode, TEICntlData, TEICntl, IWP, IRP, IntEn,
+	// IntStat, Vertex Control, the set-up's registers, ESCapAddr / Data, TxtCntl, Snoop, SuperGenControl, FBClip, DestCntl,
+	// DestBaseAddr, DestXStride, ZBaseAddr, ZClip) is not done and raises SuperInt; the TE goes on (6.5.2.1.7; FZ-35S settle5 s1,
+	// s1v, s1t, s1i, s1f, settle6d iwp / sdb / stx: rule GC-SUPER). A list write to 0x46450 (TxtSrcExp in the Bulldog ASIC Specification (1993)) raises the
+	// illegal-instruction error; the TE goes on (settle3 EX: rule GC-46450)
+	wire         r_list = ls_we && !we;
+	wire         r_sup = r_list && (r_unit == 3'd0 ? (r_reg == 9'd0 || r_reg == 9'd2 || r_reg == 9'd3 || (r_reg >= 9'd6 && r_reg <= 9'd10))
+		: r_unit == 3'd1 ? 1'b1 : r_unit == 3'd2 ? (r_reg == 9'd1 || r_reg == 9'd2) : r_unit == 3'd3 ? r_reg == 9'h100
+		: r_unit == 3'd4 ? (r_reg == 9'd0 || r_reg == 9'd1 || r_reg == 9'd6 || (r_reg >= 9'd9 && r_reg <= 9'd11) || r_reg == 9'd17
+			|| r_reg == 9'd19) : 1'b0);
+	wire         r_x450 = r_list && r_unit == 3'd3 && r_reg == 9'h114;
 	wire  [31:0] mm_new = md(gc_master, r_d, r_mode);
 	logic        irp_early;             // at the list's end, with pixels still on their way or the caches not yet written back
+	// The blender's Status register (DB 0x48010): 16 bits, AnyRend 0, ZFuncStat 3:1, ALUStat 12:4, ZClip 13, WinClip 14, FBClip 15 (IBM bits
+	// 16-31: a list writing ffffffff reads 0000ffff). Drawing sets AnyRend (a written pixel), WinClip and FBClip (a pixel the window or the
+	// frame buffer clips), ZClip (a pixel outside the Z window: st_zclip), ZFuncStat (the Z test's answer, > = <) and ALUStat (each
+	// channel's ALU result <, =, > 0) for pixels no discard but Z's takes, ALUStat only when blending; IntStat's AnyRendInt (15),
+	// WinClipInt (11) and FBClipInt (18) latch as those bits are set, by drawing or by a write, whatever IntEn says; ALUStatInt and
+	// ZFuncStatInt never do. FZ-35S privprobe UNIT_RESULTS.md section 4 items 1-7: rules CPU-ST, CPU-INT. In
+	// every build: the arcade boards have the same chip (CPUST stays as a name for the rule's logic)
+	localparam bit CPUST = 1'b1;
+	logic [15:0] db_stat;
+	logic [15:0] st_ev;                 // (this clock's drawing events, in Status's bits)
+
+	// The CPU's reads of the set-up, the edge walker, the texture mapper, the blender and the TRAM (rules CPU-READ, CPU-TRAM, CPU-RSV:
+	// FZ-35S privprobe UNIT_RESULTS.md sections 3.2, 5, 6; Bulldog ASIC Specification (1995) pages 26-27, 53, 215). The chip keeps what was written; so
+	// does this, in block RAMs read a clock ahead with pre_a (pa_r: pre_a a clock on, the access's own address):
+	//   - the set-up's slots, 0x42000 + 64 x slot + 4 x word (slot A, B, C = 0, 1, 2; words x y r g b a W uW vW): sv_ram, written as the
+	//     vertices' memory is (vram, x and y with it: the colours as trunc(c x 255)), each word in TE floating point (sign 31, the 7-bit
+	//     exponent offset 63 that drops IEEE exponent bit 6, the 24-bit mantissa with its leading 1 visible: the same, page 215; 10.0 =
+	//     42a00000). The words after vW (the set-up's intermediates, iv1-21) and the fourth slot (0x420C0 +) are not written: they
+	//     read 0 (the chip shows its working values there: not built). Vertex State (0x42100): VCNT, TSORT
+	//   - the edge walker's, texture mapper's and blender's registers (ES 0x44000 / 4, TM 0x46400 - 0x4644C, DB 0x48000 - 0x48084 but
+	//     Status): rs_ram, each write's result (set / clear / direct, as the register's own write) written a clock after the write
+	//     (its old value read from rs_rmw, a copy); cleared after a reset, as the registers are. Two writes to one register in
+	//     consecutive clocks (a CPU's and a list's held one, or two CPUs') leave the first's value: a list writes one every two clocks
+	//   - the TRAM, 0x000C0000 +, every 16 KB through 0xCFFFF (address bits 19:16 0xC, the low 14 the index); 0xD0000 - 0xFFFFF read
+	//     0a000001 (the PowerBus controller's ID word on that unit: FITTED, the bus's answer or a decode outside the TE, not separable).
+	//     The TRAM's read port is fetch_a's, taken when the TE is stopped and its pipeline empty (cpu_ton); while the TE runs, its
+	//     pipeline keeps the port and the CPU reads whatever word the pipeline last read (the spec is silent: UNTESTED)
+	// Reserved addresses read 0 (Bulldog ASIC Specification (1995) page 22; privprobe 21 of 23), the PIP (0x46000 - 0x463FF) and ESCapData too (not built).
+	// In every build: the arcade boards have the same chip (CPURD a name for the rule's logic; rtl/m2_boot.sv's TRAM decode)
+	localparam bit CPURD = 1'b1;
+	logic [19:2] pa_r;
+	logic [31:0] sv_q, rs_q, cpu_tq;
+	logic [4:0]  cpu_vs;
+	logic        cpu_ton;
+	always_ff @(posedge clk) pa_r <= CPURD ? pre_a : 18'h0;
+	// (the rs_ram index: ES 0-63, TM 64-127, DB 128-191; a write to a register the chip has: lists not to supervisor ones)
+	function automatic logic [7:0] rs_ix(input logic [2:0] u, input logic [5:0] r);
+		return {u[2], u[0] && !u[2], r};
+	endfunction
+	wire         rs_wok = r_we && !r_sup && ((r_unit == 3'd2 && r_reg <= 9'd1) || (r_unit == 3'd3 && r_reg >= 9'h100 && r_reg <= 9'h113)
+		|| (r_unit == 3'd4 && r_reg <= 9'd33 && r_reg != 9'd4));
+	// (the texture mapper's registers the spec marks RW take the word whatever the mode (above: tm_m); the rest set / clear)
+	wire         rs_dir = r_unit == 3'd3 && ((r_reg[4:0] >= 5'd5 && r_reg[4:0] <= 5'd12) || r_reg[4]);
+	logic        rs_v, rs_es, rs_clr;
+	logic [7:0]  rs_wa, rs_cn;
+	logic [31:0] rs_d, rs_qr;
+	logic [1:0]  rs_m;
+	wire  [31:0] rs_new = md(rs_qr, rs_d, rs_m) & (rs_es ? 32'h7 : 32'hffffffff);
+	te_ram #(.W(32), .AW(8)) rs_rmw (.clk, .we(CPURD && (rs_v || rs_clr)), .wa(rs_clr ? rs_cn : rs_wa), .wd(rs_clr ? 32'h0 : rs_new),
+		.re(1'b1), .ra(rs_ix(r_unit, r_reg[5:0])), .rd(rs_qr));
+	te_ram #(.W(32), .AW(8)) rs_ram (.clk, .we(CPURD && (rs_v || rs_clr)), .wa(rs_clr ? rs_cn : rs_wa), .wd(rs_clr ? 32'h0 : rs_new),
+		.re(1'b1), .ra(rs_ix(pre_a[15:13], pre_a[7:2])), .rd(rs_q));
+	always_ff @(posedge clk)
+		if (rst || !CPURD) begin rs_v <= 1'b0; rs_clr <= CPURD; rs_cn <= 8'd0; end
+		else
+		begin
+			rs_v <= rs_wok;
+			rs_wa <= rs_ix(r_unit, r_reg[5:0]);
+			rs_d <= r_d;
+			rs_m <= rs_dir ? 2'd0 : r_unit == 3'd3 ? tm_m : r_mode;
+			rs_es <= r_unit == 3'd2 && r_reg == 9'd0;
+			if (rs_clr) begin rs_cn <= rs_cn + 8'd1; if (rs_cn == 8'hbf) rs_clr <= 1'b0; end
+		end
 
 	always_comb
 	begin
 		rd = 32'h0;
-		if (a[15:13] == 3'd0)
+		if (pa_r[19])
+			rd = pa_r[17:16] == 2'd0 ? cpu_tq : 32'h0a000001;
+		else if (a[15:13] == 3'd0)
 			case (a[10:2])
 				9'd0: rd = gc_master;
 				9'd2: rd = gc_idata;
@@ -211,6 +295,12 @@ module m2_te (
 				9'd9: rd = gc_ist;
 				default: ;
 			endcase
+		else if (CPUST && a[15:13] == 3'd4 && a[10:2] == 9'd4)
+			rd = 32'(db_stat);
+		else if (a[15:13] == 3'd1)
+			rd = a[10:8] == 3'd0 ? sv_q : a[10:2] == 9'h040 ? 32'(cpu_vs) : 32'h0;
+		else if (a[15:13] == 3'd2 || a[15:13] == 3'd4 ? a[10:8] == 3'd0 : a[15:13] == 3'd3 && a[10:8] == 3'd4)
+			rd = rs_q;
 	end
 
 	assign intr = {gc_ist[11], gc_ist[10], gc_ist[9], gc_ist[8], (gc_ist[15:8] & gc_ien[15:8]) != 8'h0};
@@ -230,7 +320,7 @@ module m2_te (
 	logic        ld_two;
 	wire         r_pip = r_we && r_unit == 3'd3 && !r_reg[8];
 	logic        pe, pu;                // the pixel pipeline moves; so do the stages before the texels
-	logic        t_hold, p_any, serial;
+	logic        t_hold, p_any, serial, serial_sp, sp_wait;
 
 	// ---- memory: the list's line buffer and the cache, never both at once ------------------------------------------------
 	logic        z_wn, c_rn, c_wn, c_rs32, c_wwait;
@@ -253,7 +343,7 @@ module m2_te (
 	assign pu = pe && !t_hold;
 	// The Z buffer's apart from RAM: nothing but this engine looks at one (the CPUs store only past its end), so memory needn't hear of it.
 	// A list clearing it draws in its place through the colour cache: what that has for there goes to the Z buffer instead of to memory
-	// (TE_ZMIRROR, the console build: to the Z buffer and to memory. IMSA shows the Z buffer's memory as a picture: its wipe from the
+	// (every build, as the chip, whose Z buffer is memory: to the Z buffer and to memory. IMSA shows the Z buffer's memory as a picture: its wipe from the
 	// menus into a race draws every other frame there, with the Z base left where it was, and the VDU reads memory)
 	logic        cc_sink, sink_wait;
 	wire         cc_sinks = db_dbase == db_zbase && 15'(cm_a[27:13] - db_zbase[27:13]) < 15'(`Z_BLOCKS);
@@ -410,6 +500,11 @@ module m2_te (
 	logic [5:0]  cx_cbits;
 	logic [3:0]  cx_ab;
 	logic [6:0]  cx_cnt;
+	logic [1:0]  cx_n0;                 // (rule LD-14) the control's count mod 4, a group of four passed, its byte lane, whether it ticks
+	logic        cx_g1;
+	logic [1:0]  cx_cl;
+	logic        cx_tk;
+	wire  [1:0]  cx_ph = cx_n0 - cx_cnt[1:0];   // (the next texel's place in its group of four)
 	logic [31:0] cx_cnst, cx_val;
 	logic        cx_pe;                 // a texel for the packer, two clocks after it's decoded (cx_pv)
 	logic [1:0]  cx_fs;                 // the texel's field to read next: its ssb, alpha, then colour (a clock each, the first two if it has them)
@@ -419,7 +514,10 @@ module m2_te (
 	logic        cx_p2;                 // two texels in it: a string's two, or a run's one twice
 	logic        cx_e, cx_r2;           // the clock before: a texel (cx_v1) or two (cx_r2: cx_v2 the second)
 	logic [31:0] cx_v1, cx_v2;
-	logic signed [29:0] cx_left;
+	// (a compressed load's count: a 24-bit down-counter, tested for 0 before each control byte (count 0 writes nothing), its control's
+	// texels taken off as they are written, so a count that ends inside a control wraps to 2^24 - k and the decoder reads on until a
+	// later control leaves exactly 0: FZ-35S fmtc4, fmtc5 hk_* / hz_*, fmtc6 h32x, fmtc7 h7_t64, fmtc11 h11_x2: rule LD-1)
+	logic [23:0] cx_left;
 	// an uncompressed load (BDA spec 6.8.2.8; TXTLDWIDTH, here tm_uvmax: the destination row's bits in 31:16, the source rows' stride in
 	// bits in 15:0; the rows in tm_count; the first source bit TxtLdSrcBase and TXTLDCNTL 2:0): each row's bits from whole source words,
 	// read from the word that holds its first bit (the bits before it dropped), up to 32 bits a clock through cx_acc, cx_k1 and the packer.
@@ -436,8 +534,16 @@ module m2_te (
 	logic [31:0] ux_aw;                 // the source word (MSB first) that holds the load's last bit
 	logic [5:0]  cx_k1, cx_k2;          // an uncompressed piece's bits (1 to 32), with cx_v1 and with cx_pv
 	wire  [6:0]  ux_k = ux_rem >= 16'd32 ? 7'd32 : 7'(ux_rem[5:0]);
+	// (after each row the source pointer moves (SrcRowBits - DstRowBits) mod 2^16 bits past the bits read: a row's start is the last
+	// one's plus SrcRowBits, plus 2^16 where SrcRowBits < DstRowBits. Bulldog ASIC Specification (1995) 6.8.8.1.2 p181 read as a 16-bit field; FZ-35S settle6b
+	// U1 36 / 36: rule LD-U16)
+	wire  [16:0] ux_adv = {tm_uvmax[15:0] < tm_uvmax[31:16], tm_uvmax[15:0]};
 	logic [3:0]  vf_i;
 	logic [4:0]  v_fl;                  // shaded, textured, perspective, new, replace
+	// A point instruction (ID 4) is consumed with its vertices' fields (as a vertex instruction's, by its flags) and does nothing:
+	// no pixel, no error, the list goes on (FZ-35S settle5 s7, 20 probes, junk in the coordinates' spare bits too: rule GC-POINT,
+	// fitted; Bulldog ASIC Specification (1995) R1 8's one pixel a vertex refuted). v_pt: the instruction is one
+	logic        v_pt;
 	wire         f_shad = v_fl[0], f_text = v_fl[1], f_prsp = v_fl[2], f_new = v_fl[3], f_rm = v_fl[4];
 	wire         v_have = vf_i < 4'd2 || (vf_i < 4'd6 ? f_shad : vf_i == 4'd6 ? f_prsp : f_text);
 	wire  [31:0] f_a = gc_irp;
@@ -456,16 +562,15 @@ module m2_te (
 	logic        ms_more;               // some (ms_left above 0: set with it, so the memory request doesn't wait on the compare)
 	logic [4:0]  ms_req, ms_wp, ms_wpd, ms_rp;
 	logic [1:0]  ms_skip;               // beats of the first line before the source
-	wire [28:0]  ml_ld = 29'(tm_count[27:0]) + 29'(tm_src[4:0]), ml_dn = ms_left - 29'd32;
+	// (TxtCount is 24 bits, bits 24-27 ignored: FZ-35S settle3 C24, rule LD-C24)
+	wire [23:0]  tm_cnt = tm_count[23:0];
+	wire [28:0]  ml_ld = 29'(tm_cnt) + 29'(tm_src[4:0]);
 	wire [4:0]   ms_out = ms_req - ms_rp;
 	wire         ms_rd = st == T_MM && ms_more && ms_out <= 5'd12 && !m_owned;   // (a write-back asking waits for the load: m_other)
-`ifdef VERILATOR
-	always_ff @(posedge clk) if (ms_more != (!ms_left[28] && ms_left != 29'd0)) $display("TE ms_more wrong");
-`endif
 	wire         ms_have = ms_wpd != ms_rp;
 	wire         ms_take = st == T_MM && mm_n != 28'd0 && ms_have && (!(mm_cmp || mm_unc) || (cx_n <= 7'd32 && !(mm_unc && (ux_seek || ux_end))));
-	// (ux_seek and ux_end count in an uncompressed load only. A build without TE_UNCOMPRESSED never clears them, and Quartus then
-	// starts them at 1: tested bare here, ux_seek kept every compressed load from taking a word, the list never ended and Battle
+	// (ux_seek and ux_end count in an uncompressed load only; both reset. A build that never cleared them (no reset) had Quartus
+	// start them at 1: tested bare here, ux_seek kept every compressed load from taking a word, the list never ended and Battle
 	// Tryst hung at its select screen)
 	// (a whole word in one clock, when source and place are in step and it's the texture memory)
 	wire         ms_two = ms_skip == 2'd0 && !mm_pip && !mm_cmp && !mm_unc && mm_src[2:0] == 3'd0 && !mm_dst[2] && mm_n >= 28'd8;
@@ -481,16 +586,97 @@ module m2_te (
 	wire  [3:0]  cx_dab = tm_exp[11] ? tm_exp[7:4] : 4'd0;
 	wire         cx_dsb = tm_exp[9];
 	wire  [5:0]  cx_dbits = cx_dcb + 6'(cx_dab) + 6'(cx_dsb);
+	// A decoded texel's colour field (hc: the texel has colour bits v). V = its first colour field (a literal source's R) or its
+	// index, plus the constant's bits 7:0, mod 256 (the constant's alone without colour bits). A 16-bit literal destination takes
+	// R = V & 31, G = 0, B = V & 15 (rule LD-10); a literal source into an indexed destination takes V, the first field (rule
+	// LD-13); otherwise as before: a literal source's bits as they are, an index plus the constant (FZ-35S,
+	// fmtc5 lc16, fmtc7 l2i7; fmtc9 UNIT_RESULTS.md s5 rules 10, 13)
+	// Rule LD-14 (tick2): an I8 source into an index of 4 bits or fewer (indexed, not transparent) writes the constant's index
+	// (bits 7:0, masked) in place of some texels of each control: in groups of four from texel 0, a string whose control byte
+	// was at byte lane 0 the first two of every group after the first that has 2 or more texels from its start; otherwise the
+	// last two of every whole group (FZ-35S, fmtc9 n9t 1,162 + n9r 22,247 texels, 0 misses; UNIT_RESULTS
+	// s5 rule 14)
+	// (a texel at place i of its group, g1: after the first group, c: texels left with it; 2 or more left from the group's start
+	// for the first pair, a whole group for the last pair)
+	function automatic logic cx_tick(input logic [1:0] i, input logic g1, input logic [6:0] c);
+		if (!cx_tk || mm_unc) return 1'b0;
+		if (cx_str && cx_cl == 2'd0) return g1 && !i[1] && (i[0] || c >= 7'd2);
+		return i[1] && (i[0] || c >= 7'd2);
+	endfunction
+	// (only an index of 4 bits or fewer ticks: the low four bits are all it changes)
+	function automatic logic [31:0] cx_tv(input logic [31:0] v, input logic t);
+		logic [3:0] m;
+		m = 4'((5'd1 << cx_dcb[2:0]) - 5'd1);
+		return t ? {v[31:4], (v[3:0] & ~m) | (cx_cnst[3:0] & m)} : v;
+	endfunction
+	// (one adder: the index, or a literal source's first field r (its R: the top cb bits, as the extractor hands it), plus the constant's
+	// bits 7:0. cx_vd: the destination takes V alone)
+	wire         cx_vd = !tm_exp[12] || tm_exp[3:0] == 4'd5;
+	function automatic logic [31:0] cx_map(input logic [31:0] v, input logic [7:0] r, input logic hc);
+		logic [31:0] s;
+		s = (hc ? (cx_lit ? 32'(r) : v) : 32'd0) + 32'(cx_cnst[7:0]);
+		if (tm_exp[12] && tm_exp[3:0] == 4'd5) return {17'd0, s[4:0], 6'd0, s[3:0]};
+		if (!cx_lit) return s;
+		if (!hc) return 32'(cx_cnst[23:0]);
+		return tm_exp[12] ? v : 32'(s[7:0]);
+	endfunction
 	// a source not on a word boundary: each word out is the end of one read and the start of the next (the first byte's in bits 7:0)
 	logic        ms_arm;
 	logic [31:0] ms_prev;
 	logic [31:0] ms_w;
+	// MMDMA and PIP loads from source byte k = 1..3: ceil((k + n) / 4) aligned reads, max(reads - 1, 1) words written, each the four
+	// source bytes from src + 4i on; with one read only, that read rotated left by k bytes (the shifter with the word as its own
+	// previous one: mm_one). FZ-35S settle3 M1, settle6b m1 / P6: rules LD-M1, LD-P6
+	logic        mm_one;
+	wire  [24:0] mm_kn = 25'(tm_cnt) + 25'(tm_src[1:0]);
+	wire  [24:0] mm_kn1 = mm_kn - 25'd1;
+	// A count-0 load makes one fetch: from a 32-byte-aligned source the whole line, else one word through the shifter (FZ-35S settle7
+	// pz7, settle8 61 cells: rule LD-LINE; Bulldog ASIC Specification (1995) 6.8.2.8.3, a count of 0 meaning no fetch, refuted). In
+	// every build: the arcade boards have the same chip
+	localparam bit LDLINE = 1'b1;
+	wire         mm_z = tm_cnt == 24'd0;
+	wire  [27:0] mm_nw = mm_z ? (LDLINE ? (tm_src[4:0] == 5'd0 ? 28'd32 : 28'd4) : 28'd0)
+		: tm_src[1:0] == 2'd0 ? 28'(tm_cnt) : mm_kn <= 25'd4 ? 28'd4 : 28'({mm_kn1[24:2], 2'b00});
+	wire  [31:0] ms_pv = ms_arm ? ms_raw : ms_prev;
+	// LdMode 1 (MMDMA) with the Compressed bit, n = TxtCount >= 32: a raw copy from the source, the first 32-byte line always fetched,
+	// then one more line per N counts, N = the texel count of the final control of the last LdMode-0 compressed load (kept across
+	// programs and TE resets: lcn_n, no reset). Rule LCN: m = n - 32; G = max(1, ceil(m / N)); r = m - N (G - 1); e = ceil((r - 2N) /
+	// 4) mod 8, 0 read as 8; T = 32 G + 4 e; copied bytes T - p (p = source mod 32). FZ-35S settle7-settle11, 1,286 cells: rule LD-LCN.
+	// Bulldog ASIC Specification (1995) 6.8.2.8.1 (the bit used only with LdMode 0) refuted. OPEN, so as before (n bytes): n 17 .. 31, N 34 and up, n = N
+	// (the chip ran away), a source not word aligned. N's power-on value is NOT measured: 32 is a GUESS (chosen as
+	// the measured cases give a plain copy there). Every build with
+	// the compressed loader (TE_COMPRESSED)
+	localparam bit LDLCN = TXCOMP;
+	// (held as N ^ 32, so the power-on 0 of a register without reset reads N = 32: the guess above)
+	logic [6:0]  lcn_x;
+	wire  [6:0]  lcn_n = lcn_x ^ 7'd32;
+	// The circuit: the count is ms_left, the fetch's own down-counter, loaded with n + p as for every load and reduced as each
+	// 32-byte line is asked for: by 33 + p at the first line (it then holds c - 1, c = the count less 32), then by N at each further
+	// line while c > N (ml_dn not negative). The line asked for when c <= N is the last; it ends at the 3-bit word position
+	// e = ceil((c - 2N) / 4) mod 8, 0 read as 8, from c - 1's low 5 bits. The bytes each line gives (32 - p, 32, 4e at the last)
+	// go onto mm_n as the line is asked for. No divider, no multiplier, no second count (lc_on: this load is one, lc_f: its first
+	// line asked for)
+	logic        lc_on, lc_f;
+	wire  [6:0]  lc_op = !lc_f ? {2'b01, tm_src[4:2], 2'b01} : lcn_n;           // (33 + p: the source word aligned)
+	wire [28:0]  ml_dn = ms_left - (LDLCN && lc_on ? 29'(lc_op) : 29'd32);
+	wire  [3:0]  lc_x = ms_left[4:1] - lcn_n[3:0] + 4'd2;                        // (((c - 1) - 2N + 4) mod 32) / 2
+	wire  [3:0]  lc_w = !lc_f ? 4'd8 - {1'b0, tm_src[4:2]} : !ml_dn[28] ? 4'd8 : {lc_x[3:1] == 3'd0, lc_x[3:1]};   // (words)
+	wire         lc_ev = LDLCN && lc_on && ms_rd && !m_busy;
+`ifdef VERILATOR
+	always_ff @(posedge clk) if (!(LDLCN && lc_on) && ms_more != (!ms_left[28] && ms_left != 29'd0)) $display("TE ms_more wrong");
+`endif
+	// (mm_n's one adder: a word or two written, and the bytes of a line asked for in an LCN load; the builds without LCN keep
+	// the plain count)
+	wire         ms_wr = ms_take && ms_skip == 2'd0 && !(ms_arm && !mm_one) && !(mm_cmp || mm_unc);
+	wire  [4:0]  mm_ow = (lc_ev ? {1'b0, lc_w} : 5'd0) - (ms_wr || !lc_ev ? (ms_two ? 5'd2 : 5'd1) : 5'd0);
+	wire [27:0]  mm_nx = !LDLCN ? (ms_two ? mm_n - 28'd8 : mm_n < 28'd4 ? 28'd0 : mm_n - 28'd4)
+		: ms_wr && !ms_two && !lc_ev && mm_n < 28'd4 ? 28'd0 : mm_n + {{21{mm_ow[4]}}, mm_ow, 2'b00};
 	wire         cx_word = ms_take && ms_skip == 2'd0 && !ms_arm && (mm_cmp || mm_unc);      // a word for the decoder this clock
 	always_comb
 		case (mm_src[1:0])
-			2'd1: ms_w = {ms_raw[7:0], ms_prev[31:8]};
-			2'd2: ms_w = {ms_raw[15:0], ms_prev[31:16]};
-			2'd3: ms_w = {ms_raw[23:0], ms_prev[31:24]};
+			2'd1: ms_w = {ms_raw[7:0], ms_pv[31:8]};
+			2'd2: ms_w = {ms_raw[15:0], ms_pv[31:16]};
+			2'd3: ms_w = {ms_raw[23:0], ms_pv[31:24]};
 			default: ms_w = ms_raw;
 		endcase
 
@@ -543,34 +729,38 @@ module m2_te (
 		m = 32'hffffffff << (8'd150 - e);
 		return f & m;
 	endfunction
-	function automatic logic signed [13:0] ftoi(input logic [31:0] f);
+	// The set-up's x, y: TRUNC toward 0, nothing cut: the sort, the deltas, the area, the scan direction and the x steps work on
+	// the true values, to +-16384 and past it (16 bits; |v| >= 32768 gives 0 as before, OPEN), Bulldog ASIC Specification (1995) 6.9.5.1-6.9.5.7
+	// pp203-205; FZ-35S holes neg3 / far / far2, holes9 (set-up cuts lost 81 / 88 cells), holes18 fb / fb2 / fx / fy / fd: rule
+	// SU-S1. Table 6.9.7's "11.13" read as a cut is refuted. Before: 14 bits, 0 from 8192 on
+	function automatic logic signed [15:0] ftoi(input logic [31:0] f);
 		logic [7:0] e;
 		logic [23:0] m;
-		logic [13:0] v;
+		logic [15:0] v;
 		e = f[30:23];
 		m = {1'b1, f[22:0]};
-		if (e < 8'd127 || e >= 8'd140) return 14'sh0;       // (off every screen, as far as this goes)
-		v = 14'(m >> (8'd150 - e));
+		if (e < 8'd127 || e >= 8'd142) return 16'sh0;
+		v = 16'(m >> (8'd150 - e));
 		return f[31] ? -$signed(v) : $signed(v);
 	endfunction
-	function automatic logic [31:0] utof(input logic neg, input logic [29:0] u);
+	function automatic logic [31:0] utof(input logic neg, input logic [33:0] u);
 		// a sign and magnitude's (not 0); exact below 2^24, then to nearest, ties to even
-		logic [29:0] s;
-		logic [4:0] n;
+		logic [33:0] s;
+		logic [5:0] n;
 		logic [24:0] m;
 		logic [7:0] e;
 		logic rnd;
-		n = 5'd0;
-		for (int b = 0; b < 30; b++) if (u[b]) n = 5'(b);
-		s = u << (5'd29 - n);
-		rnd = s[5] && (s[6] || s[4:0] != 5'd0);
-		m = {1'b0, s[29:6]} + 25'(rnd);
+		n = 6'd0;
+		for (int b = 0; b < 34; b++) if (u[b]) n = 6'(b);
+		s = u << (6'd33 - n);
+		rnd = s[9] && (s[10] || s[8:0] != 9'd0);
+		m = {1'b0, s[33:10]} + 25'(rnd);
 		e = 8'd127 + 8'(n);
 		if (m[24]) begin e = e + 8'd1; m = m >> 1; end
 		return {neg, e, m[22:0]};
 	endfunction
 	function automatic logic [31:0] itof(input logic signed [29:0] i);
-		return i == 30'sh0 ? 32'h0 : utof(i < 0, i < 0 ? 30'(-i) : 30'(i));
+		return i == 30'sh0 ? 32'h0 : utof(i < 0, i < 0 ? 34'(30'(-i)) : 34'(30'(i)));
 	endfunction
 
 	// ---- vertices: 3 of 16: 2-5 r g b a (scaled, whole), 6 w, 7 uw, 8 vw. X, Y and W's exponent are registers --------------
@@ -578,15 +768,21 @@ module m2_te (
 	logic [5:0]  vw_a, vr_a;
 	logic [31:0] vw_d, vr_q;
 	ppc_ram_s #(.W(32), .AW(6)) vram (.clk, .we(vw_e), .wa(vw_a), .wd(vw_d), .ra(vr_a), .rd(vr_q));
-	logic signed [13:0] xi [0:2];
-	logic signed [13:0] yi [0:2];
+	// (CPURD: the slots as the CPU reads them, each word as vram's in TE floating point: IEEE bit 29 dropped (the internal float already
+	// holds exponent bit 6 as its inverse there, rule SU-F0), the leading 1 shown in bit 23 unless the value is 0)
+	te_ram #(.W(32), .AW(6)) sv_ram (.clk, .we(vw_e), .wa(vw_a), .wd({vw_d[31:30], vw_d[28:23], vw_d[30:23] != 8'd0, vw_d[22:0]}),
+		.re(1'b1), .ra(pre_a[7:2]), .rd(sv_q));
+	logic signed [15:0] xi [0:2];
+	logic signed [15:0] yi [0:2];
 	logic [7:0]  wexp [0:2];
 
 	logic [15:0] vn;
 	logic [2:0]  tsort;
 	logic [1:0]  vcnt, vslot;
+	assign       cpu_vs = {vcnt, tsort};     // (Vertex State, 0x42100: VCNT 4:3, TSORT 2:0; privprobe 2c 0x19)
 	logic [31:0] fw_q;
 	logic        vf_v;
+	logic        vf_s;                  // (the field goes in from its slot, vr_q: a colour without SHAD, rule SU-M255)
 	logic [3:0]  vf_d;
 	logic [3:0]  vm_v, vm_c;
 	logic [5:0]  vm_a [0:3];
@@ -601,26 +797,46 @@ module m2_te (
 	val_t        ddx [0:6];
 	val_t        slope [0:6];
 	val_t        s_v [0:6];             // the pixel's
-	logic signed [13:0] x1, x2, x3, y1, y2, y3;
+	logic signed [15:0] x1, x2, x3, y1, y2, y3;
 	logic [1:0]  v_top, v_mid, v_bot;
 	logic [1:0]  wrange;
-	logic signed [29:0] aria;
-	logic [29:0] ar_u;                      // |aria|, and its sign, for its float a clock later
+	logic signed [34:0] aria;
+	logic [33:0] ar_u;                      // |aria|, and its sign, for its float a clock later
 	logic        ar_n;
 	logic        scan_lr;
 	logic        w_on;                  // a triangle's being walked
-	logic signed [13:0] wk_x2, wk_y2, wk_y3, wk_xst1, wk_xstl, wk_xys1, wk_xysl, wk_dy1, wk_dyl;
+	logic signed [13:0] wk_x2, wk_xst1, wk_xstl, wk_xys1, wk_xysl, wk_dy1, wk_dyl;
+	logic [10:0] wk_y2, wk_y3;          // (|y2|, |y3| mod 2048: the row counter's compares, rule EW-W3)
 	logic        wk_lr, wk_flat, wk_still;
+	logic        wk_side;               // (the short side is the second: a flat top, or past the switch; it switches once)
+	logic        wk_skip;               // (the next span is a pointed top's apex row: not sent, rule EW-W5)
 	logic [1:0]  wk_wr;
 `ifdef Z_SDRAM
 	assign       z_fwd = wk_lr;
 `endif
 	logic [31:0] fa_aria;
-	logic signed [13:0] fc_c;
-	logic signed [13:0] xstep0, xstep1, xstepl, dy0, dy1, dyl;
+	logic signed [16:0] fc_c;
+	logic signed [16:0] xstep0, xstep1, xstepl;
+	logic signed [13:0] dy0, dy1, dyl;
 	logic signed [13:0] xys0, xys1, xysl;
 	logic [2:0]  fc_i;
-	wire signed [13:0] x12 = x1 - x2, x23 = x2 - x3, x31 = x3 - x1, y12 = y1 - y2, y23 = y2 - y3, y31 = y3 - y1;
+	wire signed [16:0] x12 = 17'(x1) - 17'(x2), x23 = 17'(x2) - 17'(x3), x31 = 17'(x3) - 17'(x1);
+	wire signed [16:0] y12 = 17'(y1) - 17'(y2), y23 = 17'(y2) - 17'(y3), y31 = 17'(y3) - 17'(y1);
+	// The walker's integer fields are sign and magnitude: xystep and dy reach it as sign + (|v| mod 2048) (Bulldog ASIC Specification (1995) table 6.9.8:
+	// s12.0, bit 8 always 0; FZ-35S holes far / far2, holes9: rule SU-S3); its row counter and x starts take |v| (6.2.4: rules
+	// EW-W3, EW-W4)
+	// (-(|v| mod 2048) for a negative v is (v mod 2048) - 2048, or 0: no adder)
+	function automatic logic signed [13:0] sm11(input logic signed [17:0] v);
+		if (v >= 0) return $signed({3'b000, v[10:0]});
+		return v[10:0] == 11'd0 ? 14'sd0 : $signed({3'b111, v[10:0]});
+	endfunction
+	function automatic logic [10:0] mag11(input logic signed [15:0] v);
+		return v < 0 ? 11'(-v) : 11'(v);
+	endfunction
+	// (the walker's x accumulators keep 14 bits: only the span ends' 11 are used)
+	function automatic logic signed [13:0] mag14(input logic signed [15:0] v);
+		return v < 0 ? 14'(-v) : 14'(v);
+	endfunction
 
 	// a multiplier for the setup's products, one for the walk's rows': two clocks
 	logic signed [17:0] mx_a, mx_b, mw_a, mw_b;
@@ -629,13 +845,13 @@ module m2_te (
 	logic [3:0]  ss, wss;
 
 	// whole-number divide
-	logic [13:0] dv_n, dv_d, dv_q;
-	logic [14:0] dv_r;
+	logic [15:0] dv_n, dv_d, dv_q;
+	logic [16:0] dv_r;
 	logic [3:0]  dv_i;
 	logic [1:0]  div_i;
-	logic signed [13:0] dv_nm, dv_dn;
+	logic signed [16:0] dv_nm, dv_dn;
 	logic        dv_flr;
-	wire  [13:0] dv_nabs = dv_nm < 0 ? 14'(-dv_nm) : 14'(dv_nm);
+	wire  [15:0] dv_nabs = dv_nm < 0 ? 16'(-dv_nm) : 16'(dv_nm);
 	always_comb
 		case (div_i)
 			2'd0: begin dv_nm = -x12; dv_dn = y12; dv_flr = !scan_lr; end
@@ -679,6 +895,7 @@ module m2_te (
 	// vertices' memory, the float-to-fixed path, at_*), and S_ATTR waits for it: SC_ATTR with at_i 7 is done
 	localparam logic [2:0] SC_ATTR = 3'd0, SC_Q1 = 3'd1, SC_Q2 = 3'd2, SC_Q3 = 3'd3, SC_Q4 = 3'd4, SC_OP = 3'd5, SC_FX1 = 3'd6, SC_IDLE = 3'd7;
 	logic [2:0]  sc;
+	logic [3:0]  fz;                    // (a shaded flat colour's zero slopes, noted before the area test: SC_OP)
 	logic [2:0]  at_i;
 	logic [31:0] q1f, q2f, q3f;
 	function automatic logic [3:0] af(input logic [2:0] i);
@@ -692,7 +909,11 @@ module m2_te (
 			default: return 4'd6;
 		endcase
 	endfunction
-	wire         at_have = at_i < 3'd4 ? f_shad : at_i < 3'd6 ? f_text : f_prsp;
+	// (U/W and V/W from the vertices' slots even when the vertices don't bring them, lookup on or off: see V_FIELD; W the same:
+	// a vertex without PRSP keeps its slot's W, and the divide, the range and Z use the kept W (FZ-35S holes4 wtex / wtexg / wz,
+	// holes6 wz6, settle2 SW: rule SU-WSLOT). A colour is read from the slots too: without SHAD for its start only (SC_OP).
+	// (W's set-up is skipped, as before, where nothing can use it: no PRSP, PERSPECTIVEOFF, no Z test or write)
+	wire         at_have = at_i != 3'd6 || f_prsp || !es_cntl[2] || db_user[10] || db_user[9];
 	// (Quartus 17 dies elaborating a case inside a function inside a cast, so no case here)
 	wire signed [5:0] af_w = wrange == 2'd0 ? 6'sd0 : wrange == 2'd1 ? -6'sd3 : wrange == 2'd2 ? -6'sd6 : -6'sd9;
 	function automatic logic signed [5:0] af_bits(input logic [2:0] i);
@@ -773,8 +994,20 @@ module m2_te (
 				r = 25'(v[47:24]) + 25'(v[23] && (v[24] || v[22:0] != 23'h0));
 			end
 		end
-		s = fx_f[31] ? -$signed({2'b00, r}) : $signed({2'b00, r});
-		fx_o = fx_at < 3'd4 ? 27'(s >>> 4) : 27'(s);
+		// 1/w's fields are s1.23 in sign and magnitude: a 24-bit magnitude, |f| modulo 2.0, so a slope or d/dx of 2.0 or more a row /
+		// pixel loses its 2.0 bit (Bulldog ASIC Specification (1995) table 6.9.8; FZ-35S, algs x4z1 / x4t, algs2 w2z1, algs4 sdz1 /
+		// sdz2 / sdt: rows EW-WS, SW-SD, SU-F1; before, r kept bit 24 here and the edge register stepped by the wrong multiple of 2.0)
+		if (fx_at == 3'(A_W)) r[24] = 1'b0;
+		// a colour field is s9.11 in sign and magnitude (Bulldog ASIC Specification 6.9.7.2, table 6.9.8: the four bits below the
+		// field dropped; 6.6.5.5 figure 6.6.9: the edge walker's 2's-complement block negates the magnitude): cut, then negated,
+		// so toward zero (FZ-35S: blindhw SPEC_FORMATS_01.md, gtri16 / gtri32 / gstep every pixel). The field's magnitude is 9.11, so a colour is taken modulo 512 (r's bit 24, 512, dropped, as the M2
+		// emulator's ieee754_to_tefix): with the wrapping accumulator a sliver's slope past 512 shows it (gtri: 11 pixels)
+		// A vertex colour's start value (the edge's, fx_to 2) is the magnitude modulo 256, 8.11, its sign dropped; the slopes keep the true
+		// values (FZ-35S, colb gv=m8: 161 cells, colb2: alternatives refuted in 193-255; the set-up's 8-bit
+		// start register, the sign not wired)
+		if (fx_at < 3'd4) r = fx_to == 2'd2 ? 25'(r[22:4]) : 25'(r[23:4]);
+		s = (fx_f[31] && !(fx_at < 3'd4 && fx_to == 2'd2)) ? -$signed({2'b00, r}) : $signed({2'b00, r});
+		fx_o = 27'(s);
 	end
 
 	// ---- the walk --------------------------------------------------------------------------------------------------------
@@ -792,6 +1025,7 @@ module m2_te (
 	typedef enum logic [2:0] { NX_N1, NX_N2, NX_A1, NX_A2, NX_LINE, NX_ROW, NX_DONE } nx_t;
 	nx_t         nx;
 	logic        nx_last;
+	logic        nx_y3;                 // (the line about to start is the triangle's last: DSPOff's row y3, or rule EW-W3B's first)
 	logic signed [13:0] y_n;
 	logic signed [27:0] row_dn, row_zn, row_sn;
 	wire         dsp_off = es_cntl[0];
@@ -808,13 +1042,6 @@ module m2_te (
 		if (v > 27'sh07fffff) return 27'sh07fffff;
 		return v;
 	endfunction
-	// 1/w down the edge is 1.23 (Bulldog ASIC Specification, table 6.6.1); the span takes its low 23 bits (0.23, table 6.7.1): W 1.5
-	// draws as 0.5, W 1 as 0 (FZ-35S, tehw v7)
-	function automatic val_t clamp24(input val_t v);
-		if (v < 0) return '0;
-		if (v > 27'sh0ffffff) return 27'sh0ffffff;
-		return v;
-	endfunction
 	// u/w and v/w past 1024 texels (FZ-35S, serialhw RESULTS_02.md section 2, RESULTS_05-09): one saturating
 	// register a coordinate, relative to the 1024-texel window (in the set-up's units, u/w x 8^r: 1024 / 8^r of u/w, RESULTS_09) of the
 	// triangle's first vertex (v1 after the sort: the top one; with a flat top the top vertex the edge down to the bottom one starts
@@ -823,18 +1050,47 @@ module m2_te (
 	// each step down the edges and along the span saturates at 0 and 2^23 - 1 as it always did. A vertex below 0 starts at its
 	// magnitude and steps by the true slope: the vertex values come in sign and magnitude, the sign dropped (FZ-35S RESULTS_11.md,
 	// xn_01: 1,528 / 1,529; the signed start 862). (Battle Tryst's tryst75 and trystsel44 have such triangles: v/w at v1 below 0 at
-	// r 1.) TE_UVCLAMP: v1's value as it is, as before
+	// r 1.)
 	function automatic val_t wst(input val_t v);
-`ifdef TE_UVCLAMP
-		return v;
-`else
 		val_t mg;
 		mg = v < 0 ? -v : v;
 		return val_t'({4'b0000, mg[22:0]});
-`endif
 	endfunction
 	function automatic val_t clampe(input int i, input val_t v);
-		return i < 4 ? clamp19(v) : i == A_W ? clamp24(v) : clamp23(v);
+		return i < 4 ? clamp19(v) : clamp23(v);
+	endfunction
+	// The edge walker's colour and u/w, v/w accumulators are the set-up's s9.11 and s11.13 registers, two's complement, and they
+	// wrap; the clamp sits between them and the span walker, on the output only (Bulldog ASIC Specification 6.6.5.5 figure 6.6.9:
+	// the output to the span walker is clamped; 6.6.5.6: the UVW path the same; table 6.6.1). FZ-35S: blindhw
+	// SPEC_FORMATS_01.md (gtri, gstep: slivers' colours wrap and come back; ptri, uvw, uvw2: long edges past the window).
+	function automatic val_t stepe(input int i, input val_t v, input logic mid);
+		if (i < 4) return val_t'($signed(v[20:0]));
+		if (i == A_UW || i == A_VW) return val_t'($signed(v[24:0]));
+		// (1/w the same: s1.23, 25-bit two's complement, wrapping; the clamp on its output only (FZ-35S, blindhw
+		// algs X4, algs2 60 / 60 cells, algs3 v8z / v8t / rise: rule EW-WS)
+		if (i == A_W) return val_t'($signed(v[24:0]));
+		return mid ? v : clampe(i, v);
+	endfunction
+	// (a colour field is s9.11, 21 bits: so it's taken as that, its higher bits copies of its sign, and the walk's registers and adders
+	// for colours are that wide)
+	function automatic val_t nare(input int i, input val_t v);
+		if (i < 4) return val_t'($signed(v[20:0]));
+		return v;
+	endfunction
+	// (what the edge hands the span walker: its value clamped)
+	function automatic val_t oute(input int i, input val_t v);
+		if (i < 4) return clamp19(v);
+		if (i == A_UW || i == A_VW) return clamp23(v);
+		if (i == A_W) return clamp23(v);
+		return v;
+	endfunction
+	// (a line's first colour: the edge's output clamped, or for an omit-right right-to-left span that less d/dx, clamped as the span
+	// walker clamps every step: one clamp after the choice. That span is only a triangle's first line, whose e_v is r1 as set up, in
+	// 0 .. 255.999 unless a vertex colour is past 1.0 or below 0; only then would clamp(clamp(r1) - ddx) differ. Before, e_v
+	// was clamped and the right-to-left start not)
+	function automatic val_t spane(input int i, input val_t v);
+		if (i < 4) return clamp19(v);
+		return v;
 	endfunction
 	// x + y, or x - y: one adder (y's bits inverted and the 1 coming in below the lowest bit)
 	function automatic val_t addsub(input val_t as_x, input val_t as_y, input logic sub);
@@ -845,16 +1101,53 @@ module m2_te (
 	// the edge's values step on one adder each: NX_A1 adds the slope, NX_A2 the step along the span (taken off going right to left);
 	// in NX_DONE it gives a line's start its first pixel's values (e_v - ddx, where that's used: right to left; 1/w without the edge's
 	// integer bit, as the start takes it)
+	// (from the edge's own value: right to left that start is only used on a triangle's first line, whose u/w and v/w are the window
+	// vertex's magnitudes below 2^23 (wst), so clamping them first would change nothing; a colour see spane)
 	val_t        ev_sum [0:6];
+	val_t        ev_out [0:6];
+	// The span walker's colour d/dx is s8.11 in sign and magnitude: the set-up's s9.11 with the magnitude's 9th integer bit dropped, so
+	// 1.0 a pixel and more wraps (FZ-35S, colb gddx=w8: 7 cells, colb2 15); the edge's step back keeps the
+	// s9.11. In two's complement: the low 19 bits, and above them the sign where those aren't all 0 (dxs_n, set as the walk starts)
+	// The span walker's u/w, v/w d/dx is s10.13 and its 1/w d/dx s0.23, both sign and magnitude: the set-up's value with the
+	// magnitude's top bit dropped (FZ-35S, algs4 uvt: rule SW-UP; algs4 sdz1 / sdz2 / sdt, algs3 ap4:
+	// SW-SD; Bulldog ASIC Specification (1995) table 6.7.1). The same form: the low 23 bits, the sign above them where those aren't all 0. The edge's step
+	// back keeps the s11.13 / s1.23 values
+	logic [6:0]  dxs_n;
+	val_t        ddx_sp [0:6];
+	always_comb
+	begin
+		for (int i = 0; i < 4; i++) ddx_sp[i] = val_t'({{8{dxs_n[i]}}, ddx[i][18:0]});
+		for (int i = 4; i < 7; i++) ddx_sp[i] = val_t'({{4{dxs_n[i]}}, ddx[i][22:0]});
+	end
 	always_comb
 		for (int i = 0; i < 7; i++)
-			ev_sum[i] = addsub(i == A_W && nx == NX_DONE ? val_t'({4'b0000, e_v[i][22:0]}) : e_v[i], nx == NX_A1 ? slope[i] : ddx[i],
-				nx == NX_A1 ? 1'b0 : !wk_lr);
+		begin
+			ev_out[i] = oute(i, e_v[i]);
+			// (NX_DONE: a right-to-left line's start, less the span walker's d/dx, then clamped as each pixel is: colb gfst=c. Only a
+			// triangle's first line starts so, where a colour's edge value is the set-up's start, 0 to 255.999 (gv=m8): its clamp is itself)
+			ev_sum[i] = addsub(i == A_W && nx == NX_DONE ? ev_out[i] : e_v[i],
+				nx == NX_A1 ? slope[i] : nx == NX_DONE ? ddx_sp[i] : ddx[i], nx == NX_A1 ? 1'b0 : !wk_lr);
+		end
 
-	wire         ins_long = wk_lr ? cf_long <= 0 : cf_long >= 0;
-	wire         ins_short = wk_lr ? cf_short <= 0 : cf_short >= 0;
-	wire         ein_long = wk_lr ? cf_long < 0 : cf_long > 0;
-	wire         ein_short = wk_lr ? cf_short < 0 : cf_short > 0;
+	// (the characteristic-function registers are 13-bit two's complement: every add wraps mod 8192 and the tests read the
+	// wrapped value, FZ-35S holes7, holes9: rule EW-W1. The registers' bit 13 is left unread)
+	wire signed [13:0] cfl = 14'($signed(cf_long[12:0])), cfs = 14'($signed(cf_short[12:0]));
+	wire         ins_long = wk_lr ? cfl <= 0 : cfl >= 0;
+	wire         ins_short = wk_lr ? cfs <= 0 : cfs >= 0;
+	wire         ein_long = wk_lr ? cfl < 0 : cfl > 0;
+	wire         ein_short = wk_lr ? cfs < 0 : cfs > 0;
+
+	// A line's span: its ends XL, XR reach the span walker modulo 2048 (11 bits; a negative walker value as two's complement:
+	// Bulldog ASIC Specification (1995) table 6.6.3: X coordinates 11.0, rule SW-P1); OmitRight decrements XR in those 11 bits first, then the span is
+	// invalid (nothing drawn) when XR < XL as unsigned numbers (6.7.6.1 p110, 6.7.7 FIRSTPIX's invalid span test: rule SW-P2;
+	// FZ-35S settle1 X1, holes9 bx1, holes12, holes15, settle6c). Else pixels XL .. XR, clipped. A pointed top's apex row is not
+	// sent at all (wk_skip, rule EW-W5: without it XR would wrap to 2047 at x 0 / 2048 / 4096). px walks from the first pixel
+	// to pxe, one past the last in walk order
+	wire  [10:0] ls_xl = wk_lr ? xs[10:0] : xe[10:0];
+	wire  [10:0] ls_xr = (wk_lr ? xe[10:0] : xs[10:0]) - 11'(omit_right);
+	wire         ls_inv = wk_skip || ls_xr < ls_xl;
+	wire signed [13:0] ls_px = $signed({3'b000, wk_lr ? ls_xl : ls_xr});
+	wire signed [13:0] ls_pxe = ls_inv ? ls_px : wk_lr ? $signed({3'b000, ls_xr}) + 14'sd1 : $signed({3'b000, ls_xl}) - 14'sd1;
 
 	// the rows' products, for the addresses
 	logic signed [27:0] row_d, row_z, row_s;
@@ -871,20 +1164,32 @@ module m2_te (
 		&& y >= $signed({3'b000, db_ywin[26:16]}) && y < $signed({3'b000, db_ywin[10:0]});
 	wire         winclipdis = (db_user[8] && win_in) || (db_user[7] && !win_in);
 	wire         zon = !m_dzbuf && db_user[10];
+	// Status ZFuncStat takes every Z test's answer, so where the pixel's result can't depend on it (DBZCNTL's answers alike: the Z
+	// cache's no-read, below) the Z buffer is still read until ZFuncStat's three bits are set, as the chip always reads (FZ-35S privprobe
+	// 2f1-2f3, DBZCNTL 0x3f: >, <, then > and =). It costs clocks in such lists (screen clears).
+	// Builds without Z_SDRAM always read
 `ifdef Z_SDRAM
 	// The Z test's answer can't depend on the value read when DBZCNTL's three pairs (greater, equal, less) are alike, as in Mercury's screen
 	// clear (CLT_ClearFrameBuffer: 0x3f, or 0x2a for Z only): the Z cache then needn't read the SDRAM for those pixels' lines (te_zc, nrd).
 	// (A list's register writes wait till no pixel is in the pipeline, so this holds from a pixel's Z read to its answer)
 	wire         zconst = db_zctl[1:0] == db_zctl[3:2] && db_zctl[3:2] == db_zctl[5:4];
-	assign       z_nrd = zconst && zon;
+	assign       z_nrd = zconst && zon && db_stat[3:1] == 3'b111;
 	// (the Z address the next span starts at, once the walker has it, while this span's drawn: so the Z cache fetches its line)
-	wire signed [13:0] z_npx = (omit_right && !wk_lr) ? xs - 14'sd1 : xs;
+	wire signed [13:0] z_npx = ls_px;
 	wire signed [27:0] z_noff = row_zn + 28'(15'($signed(db_zoff[27:16])) + 15'(z_npx));
 	assign       z_naddr = db_zbase + {3'(z_noff[27] ? 3'b111 : 3'b000), z_noff, 1'b0};
 	assign       z_nv = w_on && nx == NX_DONE && !nx_last && zon;
 `endif
-	wire         zclip = zon && (z_xo < 0 || z_yo < 0 || z_xo >= $signed({4'b0000, db_zclip[26:16]}) || z_yo >= $signed({4'b0000, db_zclip[10:0]}));
+	wire         zwout = z_xo < 0 || z_yo < 0 || z_xo >= $signed({4'b0000, db_zclip[26:16]}) || z_yo >= $signed({4'b0000, db_zclip[10:0]});
+	wire         zclip = zon && zwout;
 	wire         zclipdis = zclip && db_discard[3];
+	// Status ZClip (bit 13) is set by the Z window's compare itself, whether or not Z buffering is on: with the ZClip register at its
+	// reset 0 every pixel walked sets it. FZ-35S privprobe UNIT_RESULTS.md section 4 item 5: set in every Status
+	// read after the first text page (no Z buffer, ZClip 0), never cleared by the OS. The gating is INFERRED (the cheapest circuit
+	// that fits that run; no unit test has yet drawn with a Z buffer whose window holds every pixel and read ZClip): ZCLIP_ON_ZBUF = 1
+	// would set it only with Z buffering on (zclip)
+	localparam bit ZCLIP_ON_ZBUF = 1'b0;
+	wire         st_zclip = ZCLIP_ON_ZBUF ? zclip : zwout;
 	wire signed [27:0] z_off = row_z + 28'(z_xo);
 	wire signed [27:0] d_off = row_d + 28'(px);
 	wire signed [27:0] s_off = row_s + 28'(s_xo);
@@ -912,14 +1217,12 @@ module m2_te (
 	wire         k_before = wk_lr ? px < k_lo : px >= k_hi;
 	wire signed [13:0] k_to = wk_lr ? (k_lo < pxe ? k_lo : pxe) : (k_hi - 14'sd1 > pxe ? k_hi - 14'sd1 : pxe);
 	logic        k_prev;                // the last pixel walked in this span was outside them
-	wire         v0_try = w_on && px != pxe && pu && !(serial && p_any);
+	logic        hg_stop;               // (rule DB-HANG, below: the source interlock has stopped the walk)
+	wire         v0_try = w_on && px != pxe && pu && !(serial && p_any) && !sp_wait && !hg_stop;
 	// (A mip-mapped triangle is walked whole, as the chip walks every triangle: its vertical step comes from U and V at one pixel of each
-	// line, which a clip may hide.)
-`ifdef TE_MIPMAP
-	wire         vl_mip = tm_addr[13] && !m_dtext && tm_addr[3:0] != 4'd0;
-`else
-	wire         vl_mip = 1'b0;
-`endif
+	// line, which a clip may hide. And every textured one: each walked pixel fetches its texels, clipped, off the frame buffer or Z-rejected
+	// too, which the held words show (rule R', dsb3); those pixels go down the pipeline without a write, v1_k low)
+	wire         vl_mip = tm_addr[13] && !m_dtext;
 	wire         k_end = v0_try && !vl_mip && (k_yout || (k_prev && k_after));
 	wire         k_jump = v0_try && !vl_mip && wk_still && k_before && !k_end;
 	wire         v0_go = v0_try && !k_end && !k_jump;
@@ -927,14 +1230,24 @@ module m2_te (
 	// The list that clears the Z buffer, drawing into the Z buffer itself, wanting nothing but its one colour in 16 bits: where four pixels make a word of memory, they go as one. Only
 	// there: on the board other flat triangles drawn this way lost pixels at the picture's lower left, which the bench doesn't show
 	logic        tri_flat, tri_still, v1_four;   // the colour the same over the triangle; every value (colour, U, V, W)
+	// (the colour slopes the set-up holds are all 0: the last shaded triangle walked was flat. Reset 0, "not known flat", which only
+	// keeps the four-pixel path and the clip jump from triangles without SHAD until then)
+	logic        col_flat;
 	// (a window that clips what's outside it, as Battle Tryst's clear has, takes four only where all four are inside it)
 	// Dithering may be on when the color going into the dither is 0 in all three channels (f4_zero). The dither adds -8 to 7 and clamps at
 	// 0, and only the top 5 bits are written, so every channel written is still 0, as without dithering. Battle Tryst's clear asks for dithering
 	// (DitherEn), and lost this path when the blender began to dither as the FZ-35S does. With no blend and no texture that color
 	// is the iterated one (TxtTABCntl c_oSel 0) or 0 (c_oSel 1, the texture's, or 3); the blend's (2) is left out.
-	wire         f4_zero = tm_tab[10:9] == 2'd1 || tm_tab[10:9] == 2'd3
+	// (without a lookup the pixel's colour is the held texel's with c_oSel 1 (2: the blend of it), so the four would differ by their
+	// lanes; its SSB, the written DSB here (no blend), may differ too, but the two lanes' are known at once: the four pixels of a
+	// word are lanes L, !L, L, !L, the walked pixel's port gives L's texel and the other port !L's (d3_o), whose SSB goes beside the
+	// pixel's to the write (dsbo8: c_wd[16], placed by te_cache in the word's other two pixels). No lane register changes in a
+	// span without lookups but the unpacker's, which a four pixel loads for both lanes. Battle Tryst's clear (trystsel44) is such
+	// a triangle: with the four-pixel write refused, its list took 161,504 clocks against 78,518)
+	wire         f4_held = !t_held || (tm_tab[10:9] != 2'd1 && tm_tab[10:9] != 2'd2);
+	wire         f4_zero = (tm_tab[10:9] == 2'd1 && !t_held) || tm_tab[10:9] == 2'd3
 		|| (tm_tab[10:9] == 2'd0 && !m_dshade && s_v[A_R][18:11] == 8'd0 && s_v[A_G][18:11] == 8'd0 && s_v[A_B][18:11] == 8'd0);
-	wire         f4_on = wk_flat && db_dbase == db_zbase && !db_dctl[0] && db_user[10:8] == 3'd0 && db_user[6:5] == 2'd0 && (!dith_on || f4_zero) && db_user[3:0] == 4'hf && db_discard[2:0] == 3'd0 && !t_look && db_dbase[2:1] == 2'd0 && row_d[1:0] == 2'd0;
+	wire         f4_on = wk_flat && db_dbase == db_zbase && !db_dctl[0] && db_user[10:8] == 3'd0 && db_user[6:5] == 2'd0 && (!dith_on || f4_zero) && db_user[3:0] == 4'hf && db_discard[2:0] == 3'd0 && !t_tex && f4_held && db_dbase[2:1] == 2'd0 && row_d[1:0] == 2'd0;
 	wire         win4 = !db_user[7] || ($signed({px[13:2], 2'b00}) >= $signed({3'b000, db_xwin[26:16]}) && $signed(px[13:2]) < $signed({3'b000, db_xwin[10:2]}));
 	wire         v0_four = f4_on && win4 && px[1:0] == (wk_lr ? 2'd0 : 2'd3) && px[13:2] != pxe[13:2] && $signed(px[13:2]) < $signed({3'b000, db_fbclip[26:18]});
 	assign       z_rn = v0_ok && zon && !zclip;
@@ -1022,6 +1335,9 @@ module m2_te (
 	// (ur shifted by w's normalising less uw's, kept to the bits that matter: 7 up, so as not to shift right)
 	wire  [5:0]  u_ls = 6'd7 + 6'(ws_c[5]) - 6'(us_c[5]), v_ls = 6'd7 + 6'(ws_c[5]) - 6'(vs_c[5]);
 	wire  [66:0] u_sh = 67'(u_r) << u_ls, v_sh = 67'(v_r) << v_ls;
+	// (the divide's output kept to 10.6, modulo 1024 texels: the bits above dropped, FZ-35S texa R2 / texa2 OVF2; the UVMAX clamp acts
+	// on that, at the texels' T)
+	wire  [15:0] t0n_u = persp_off ? u_c[5] : u_sh[42:27], t0n_v = persp_off ? v_c[5] : v_sh[42:27];
 
 	wire  [9:0]  umask = tm_uvmask[25:16], vmask = tm_uvmask[9:0];
 	// LOD 0's size, less 1 (the largest U and V): UVMAX is the coarsest level's (LODMAX's), each finer one twice it, and no more than UVMASK
@@ -1049,7 +1365,7 @@ module m2_te (
 	// (a pixel with no next one in its span keeps the last pixel's step, which can be another texture's: no more than this one's LODMAX)
 	wire  [1:0]  t_lodc = t_lod > lodmax ? lodmax : t_lod;
 	wire  [2:0]  t_fld = t_inr ? tm_addr[9:7] : t_min ? tm_addr[12:10] : tm_addr[6:4];
-	wire         t_bil = t_fld[1];
+	wire         t_bil = t_fld[1] && !t_held;
 `ifdef TE_MIPMAP
 	// Two levels blended by blend = (RO >> LOD) - 1 in six bits: A, this pixel's level, and B, the next. Between levels the region's field
 	// says (bit 0 blends, bit 1 bilinear at the nearer level: quasi-trilinear). Past the coarsest level (t_pc: every pixel at LODMAX 0,
@@ -1058,15 +1374,17 @@ module m2_te (
 	// level 0, its own wrap), and the region's own filter for both (minified the min field's, magnified the mag field's; bilinear with
 	// no offset, rounded as the main sample) (FZ-35S RESULTS_11.md section 2, the 32 lodc captures: point 1,328 / 1,344, bilinear 1,248 /
 	// 1,248; qtrihw v7, v8 B; RESULTS_01.md 2a). The same sample and blend stage as between levels, run again: two point samples the
-	// linear pixel (two clocks), one bilinear and one point the quasi-trilinear one (four; between levels only), two bilinear three
-	// passes (six, t_bb: the first pass's result comes round again two clocks later, beside the second's, through the feedback the
-	// quasi-trilinear pixel has).
+	// linear pixel (two clocks), one bilinear and one point the quasi-trilinear one (four; past the coarsest level too, TM-P1).
 	logic [5:0]  t_bl;
 	logic        t_pc;
-	wire  [2:0]  t_mnf = tm_addr[12:10];
 	wire         t_nf = !t_bl[5];        // (the nearer level is the finer)
-	wire         t_two = t_bl != 6'd0 && (t_pc ? t_mnf[0] : t_fld[0]);
-	wire         t_ba = t_pc ? t_bil : t_bil && t_nf, t_bb_ = t_pc ? t_bil : t_bil && !t_nf;   // (A bilinear, B bilinear)
+	// Past the coarsest level too, a quasi-trilinear blend filters only the nearer sample: w < 0x20 level LODMAX bilinear and X point,
+	// else the reverse (FZ-35S settle2 L3, settle6a P1 175 / 175, P1F, P1X: rule TM-P1; Bulldog ASIC Specification (1995) 6.8.6.4.4 p172 refuted); and a
+	// magnified pixel at LODMAX 0 blends by the MAG field's bit 0 (settle6a b P4 146 / 146: rule TM-P4, lv_x: level 1 through the
+	// X path as before). Before: both samples bilinear past the coarsest level, and the min field's bit 0 for every pixel at LODMAX 0.
+	// (Console builds: TE_MIPMAP; the arcade builds have no level path)
+	wire         t_two = t_bl != 6'd0 && t_fld[0] && !t_held;
+	wire         t_ba = t_bil && t_nf, t_bb_ = t_bil && !t_nf;   // (A bilinear, B bilinear)
 	wire         t_lin = t_two && !t_ba && !t_bb_;
 `ifdef TE_QTRI
 	// Quasi-trilinear (a field 3 with a blend): a bilinear sample at the nearer level (the finer while w < 32), rounded to 8 bits, blended
@@ -1076,19 +1394,22 @@ module m2_te (
 	// a linear blend's finer or coarser operand (bk_fb, bk_sw). Four clocks a pixel (the chip: three, BDA table 6.8.2's 0.33 a tick).
 	wire         t_qt = t_two && (t_ba ^ t_bb_);
 	wire         t_qa = t_ba;            // (the quasi-trilinear pixel's bilinear sample is A's)
-	wire         t_bb = t_two && t_ba && t_bb_;
 `else
 	wire         t_qt = 1'b0;
-	wire         t_bb = 1'b0;
 `endif
 `else
 	assign       t_inr = 1'b0;
 	wire  [5:0]  t_bl = 6'd0;
 	wire         t_lin = 1'b0;
 	wire         t_qt = 1'b0;
-	wire         t_bb = 1'b0;
 `endif
-	wire         t_look = tm_addr[13] && !m_dtext;
+	// Rule R' (FZ-35S, dsb, dsb2, dsb3): a pixel without a lookup runs the same texture path as one with,
+	// on its own U, V (the vertex slots' u/w, v/w, which an untextured vertex leaves), with the TRAM read replaced by its lane's held
+	// word (hw0, hw1: below): t_tex a real lookup, t_held none, t_look the texture path runs. Point sampled, one clock (t_bil, t_two
+	// off: the filter with no lookup is not measured). Disable Texture holds the texture mapper in reset: colour, alpha, SSB 0.
+	wire         t_tex = tm_addr[13] && !m_dtext;
+	wire         t_held = !tm_addr[13] && !m_dtext;
+	wire         t_look = t_tex || t_held;
 	wire         blen = db_user[6] && !m_dblend;
 	wire         sren = db_user[5] && blen;
 	// The color cache hears of a pixel's source line as the walker hands the pixel in, some twenty stages before the read (T2): once for each
@@ -1101,6 +1422,19 @@ module m2_te (
 	always_ff @(posedge clk)
 		if (rst || !w_on) cs_v <= 1'b0;
 		else if (cs_n) begin cs_v <= 1'b1; cs_last <= s_addr[27:5]; end
+	// The source interlock (rule DB-HANG): when a pixel's source address enters a new 32-byte block (not at its span's first pixel),
+	// bits 24:5 of that block are compared with the previous pixel's destination block, the open write buffer. On a match the TE
+	// stops, unless that pixel filled the buffer's last slot in the walk direction (a full buffer goes out by itself): the pixel
+	// and the rest are not drawn and the list never ends; the OS driver's timeout resets the TE. Only with BlendEn and SrcInEn
+	// (sren: every pixel then asks for its source); discards, Z, masks and dither don't matter (cs_n: every pixel the clips keep).
+	// FZ-35S colb4 RESULTS.md sections 2 and 9 item 3 (HAf by prediction); Bulldog ASIC Specification (1995) p285 (the block address
+	// check can hang the engine), 6.10.4.3.2 (25-bit addresses). Not modeled: the chip also loses the open block's earlier pixels
+	// of the span. In every build: the arcade boards have the same chip
+	localparam bit DBHANG = 1'b1;
+	logic [24:1] hg_pd;                 // the previous kept pixel's destination address (no reset: hg_pv says when it's this span's)
+	logic        hg_pv;                 // a kept pixel before this one in its span
+	wire         hg_last = db_dctl[0] ? hg_pd[4:2] == (wk_lr ? 3'd7 : 3'd0) : hg_pd[4:1] == (wk_lr ? 4'hf : 4'h0);
+	wire         hg_hit = DBHANG && cs_n && hg_pv && !wk_first && s_addr[24:5] == hg_pd[24:5] && !hg_last;
 	// and of the line it will write (if it's drawn: the Z test and the discards come later), so the line in its place can go back to memory first
 	logic [27:5] cd_last;
 	logic        cd_v;
@@ -1113,88 +1447,75 @@ module m2_te (
 
 	// the walker's pixel
 	logic        v1_v, v2_v, v3_v, v4_v, v5_v, v6_v, v7_v, v8_v, v9_v;
-	logic        vx_v;                  // (TE_MIPMAP: the stage between v8 and v9)
+	logic        vx_v;                  // (the stage between v8 and v9: t2, where the level is decided)
 	logic [9:1]  wk;                    // these stages hold a pixel the walker stepped to, kept or not: in a row, the next pixel along the span
 	logic [9:1]  wf;                    // and it's its span's first: a stall as a span starts leaves no gap between it and the last span's, and
 	                                    // that span may be two rows up, past a row with none (a thin triangle's), so a row's low bit can't tell
 	logic        wk_first;              // (the walker's next pixel is its span's first; not TE_WATCH's w_first)
-	// The level and weight (and min or mag) by the chip's rule (FZ-35S, qtrihw v5 section 5, v6
-	// section 3: 22,400 / 22,400 values on v5, every pixel of v6's FRAC, KNEE, SLIV and TALL sets): U and V cut to 1/16 texel; the pixels in
-	// pairs from the span's first pixel in walk order, both taking the pair's D = max(|dU|, |dV|); a lone last pixel the previous pair's D,
-	// a one-pixel span D 0 (BDA 6.8.3.4.1: the last texel takes the LOD of the one before it). wp: the pixel is its
+	assign       sp_wait = serial_sp && wk_first && p_any;   // (a span's first pixel waits for the last span's writes: coh=sp, below)
+	// The level and weight (and min or mag) by the chip's rule (texa / texa2, below): U and V cut to 1/16 texel; the pixels in
+	// pairs from the span's first pixel in walk order, both taking the pair's D; a lone last pixel the previous pair's D,
+	// a one-pixel span 1.0 (BDA 6.8.3.4.1: the last texel takes the LOD of the one before it). wp: the pixel is its
 	// pair's second (k_par: the walker's, from the span's first pixel; a jump keeps the count).
 	logic        k_par;
 	logic [9:1]  wp;
+	logic        t_wp, t_last, t_ph;    // (rule R') the pixel at T: its pair's second (lane 1); its span's last; a phantom (below)
+	logic        t_fst;                 // (rule UP-U5) and its span's first
+	logic [9:1]  wph;                   // (beside wk: a phantom, a lone last pixel's partner that only fetches)
+	logic [9:1]  w4;                    // (beside wk: a four-pixel step)
+	logic        t_f4;
+	logic        v0_ph, ph_done;
+	// (rule R') a textured span that walked an odd number of pixels: its lone last pixel's partner fetches one step on (lane 1), a pixel
+	// that only goes through the texture path, after the span's last and before the next line
+	wire         ph_need = t_tex && k_par && !ph_done;
+	assign       v0_ph = w_on && px == pxe && pu && ph_need && !(serial && p_any);
 	logic [14:0] pd;                    // the last pair's D (1/16 texel)
 	logic [15:0] t0_u, t0_v, t1_u, t1_v;    // 10.6 (the texels are looked up with 10.4)
-`ifndef TE_MIPMAP
-`ifndef TE_DIV_PIXEL
-	logic [15:0] tp_u, tp_v;            // (the builds without mip-maps: the pixel before t1's, at 1/64, for the pair divide)
-`endif
-`endif
-	// (the level path's U and V, 10.4: the clamped coordinate, in the triangle's window, 0 to 16383: RULE 1, L = clamp(16 u - B, 0, 16383))
-	wire  [13:0] t0_lu = t0_u[15:2], t0_lv = t0_v[15:2];
-	wire  [13:0] t1_lu = t1_u[15:2], t1_lv = t1_v[15:2];
-	wire  [14:0] t_du = {1'b0, t0_lu} - {1'b0, t1_lu}, t_dv = {1'b0, t0_lv} - {1'b0, t1_lv};
-`ifdef TE_MIPMAP
-	// The vertical step of a mip-mapped triangle, as the chip has it (Bulldog ASIC Specifications Rev 1.1, 6.8.3.4.2 and 6.7.6.2; measured on
-	// an FZ-35S, miptest v2): a line latches U and V at X = (xs + xe) >> 1 of the edge walker's values; the next line
-	// compares at the pixel with that X, and the larger difference is RO_Y from the pixel pair holding it on (pairs from the line's first
-	// pixel: the chip draws two a tick). Before it the old RO_Y stays; a triangle starts with 0. The level comes from the larger of RO_Y
-	// and the step to the next pixel, in 1/64 texel (the M2 emulator's walk_edges and walk_span).
+	// The level path, the same in every build (FZ-35S, texa, texa2: 759 / 759 cells, texalib.py FIT'; at
+	// LODMAX 0 it decides min or mag, so the builds without mip-maps have it too). The coordinates as SHOWN, the pair's second already
+	// the mean of its neighbours (the pair divide, below at t1), cut to 1/16 texel:
+	//   D: the pair's own step, |S(second) - S(first)|, max over u and v, not halved (texa R4, BDA 6.8.3.4.1: LOD0 from (U0[i], U1[i]));
+	//     a lone last pixel the pair before's, a one-pixel span 1.0 (never magnified, texa2 R9': no zero detect without an RO)
+	//   the row term: a line latches the shown U and V at X = (xs + xe) >> 1 of the edge walker's raw ends (texa R5, R7; qtrihw v5
+	//     clause 5); the next line compares there, RO_Y = the larger difference, from the pixel pair holding that X on (R6); before it
+	//     the old RO_Y; a triangle starts with 0
+	//   RO = max(D, RO_Y) at every LODMAX (R8): the level, the weight, and min or mag
+	// All of it at t2 (ts2), the stage before the texels' T: the pair's first there, its second at t1.
 	logic        vl_cv, vl_any, vl_tri;
 	logic signed [13:0] vl_cx, vl_xc;   // the X this line compares at (the last line's latch), the X it latches at
 	wire         v0_lat = px == vl_xc;
 	wire         v0_c0 = vl_cv && px == vl_cx;                  // the pixel itself
 	logic [9:1]  wl, wc0, wt;           // (beside wk: latch here, compare here, the triangle's first)
-`ifdef TE_ROWSTEP_OLD
-	wire  signed [13:0] vl_pn = wk_lr ? px + 14'sd1 : px - 14'sd1;
-	wire         v0_c1 = vl_cv && !k_par && vl_pn == vl_cx;     // its pair's first, a pixel ahead of it
-	logic [9:1]  wc1;                   // (compare with the next pixel's)
-`endif
-	logic [13:0] ro_cu, ro_cv, ro_pu, ro_pv;    // U and V latched on this line, on the last (1/16 texel: each cut before the subtract,
-	logic [14:0] ro_y;                          // FZ35S_v5 clause 5); RO_Y
-	function automatic logic [14:0] adif(input logic [13:0] a, input logic [13:0] b);
-		return a > b ? 15'(a - b) : 15'(b - a);
+	logic [13:0] ro_cu, ro_cv, ro_pu, ro_pv;    // U and V latched on this line, on the last (1/16 texel); RO_Y
+	logic [14:0] ro_y;
+	function automatic logic [14:0] adif(input logic [13:0] da, input logic [13:0] db);
+		return da > db ? 15'(da - db) : 15'(db - da);
 	endfunction
-	// Over three clocks, with a stage more than a build without mip-maps has (t2, between t1 and the texels' T):
-	//   the pixel at t0: its U, V latched, or their distance from the last line's latch kept (rs_n, then rs_x);
-	//   at t1, the next pixel at t0: the step between them kept (h_x);
-	//   at t2, the next at t1: RO_Y, D, the level and the blend, from those (a pair's second pixel: its first's pair D, pd).
 	logic [15:0] ts2_u, ts2_v;          // (the stage called t2 above; t2_v is another stage's)
-	logic [14:0] rs_n, rs_x, h_x;
-	logic        h_xv;
-	wire  [13:0] m_pu = wf[7] ? ro_cu : ro_pu, m_pv = wf[7] ? ro_cv : ro_pv;
-	wire  [14:0] m_su = adif(t0_lu, m_pu), m_sv = adif(t0_lv, m_pv);
-	wire  [14:0] m_hu = adif(t0_lu, t1_lu), m_hv2 = adif(t0_lv, t1_lv);
-`ifdef TE_PAIR_OLD
-	wire  [14:0] m_pd = !wp[9] && h_xv ? h_x : wf[9] ? 15'd0 : pd;
-`else
-	// The pair's D (FZ-35S RESULTS_05.md section 1, RULE 1 3-4: xw 39,668 / 39,936): pixels in pairs from the span's first pixel, one sample
-	// a pair, D = round_half_up(|S - S(the left neighbour)| / 2). The sample sits where the pair's first pixel in scan order is, so S
-	// against its neighbour's is the pair's first pixel against the pixel two on in scan order (left to right 2k and 2k + 2, right to
-	// left 2k + 1 and 2k - 1: the chip's x = 2k + 2 and 2k + 1 by vertex order); the last pair in a span takes the one before's (the
-	// leftmost uses its right neighbour's), a span's lone first pixel (a pair's second) its own step to the next
-	wire         m_d2v = wk[8] && wk[7] && !wf[8] && !wf[7];
-	wire  [14:0] m_d2u = adif(ts2_u[15:2], t0_u[15:2]), m_d2v_ = adif(ts2_v[15:2], t0_v[15:2]);   // (D = max(D_u, D_v))
-	wire  [14:0] m_d2 = 15'((16'(m_d2u > m_d2v_ ? m_d2u : m_d2v_) + 16'd1) >> 1);
-	wire  [14:0] m_pd = !wp[9] ? (m_d2v ? m_d2 : wf[9] ? (h_xv ? h_x : 15'd0) : pd) : wf[9] ? (h_xv ? h_x : 15'd0) : pd;
-`endif
-	// The new RO_Y, measured at c, applies from c in scan direction: x >= c left to right, x < c right to left, so a line walked right to
-	// left keeps the old RO_Y at c itself and takes the new from the next pixel (FZ-35S, serialhw RESULTS_02
-	// section 3: 384 / 384 pixels; the M2 emulator's walk_span). TE_ROWSTEP_OLD: from the pixel pair holding c, either way (m_c1)
-`ifdef TE_ROWSTEP_OLD
-	wire         m_c1 = wc1[9] && wk[8] && !wf[8];
-	wire  [14:0] m_roy = wc0[9] ? rs_x : m_c1 ? rs_n : wt[9] ? 15'd0 : ro_y;
-	wire  [14:0] m_roy_n = m_roy;
-`else
-	wire  [14:0] m_roy = wc0[9] && wk_lr ? rs_x : wt[9] ? 15'd0 : ro_y;
-	wire  [14:0] m_roy_n = wc0[9] ? rs_x : m_roy;  // (what the pixels after this one take: p_any keeps wk_lr this triangle's)
-`endif
+	wire         m_in = wk[8] && !wf[8];                        // the pixel at t1 is the next in the span of the one at t2
+	wire  [14:0] m_du = adif(ts2_u[15:2], t1_u[15:2]), m_dv = adif(ts2_v[15:2], t1_v[15:2]);
+	wire  [14:0] m_pd = wp[9] ? pd : m_in ? (m_du > m_dv ? m_du : m_dv) : wf[9] ? 15'd16 : pd;
+	// (RO_Y: the compare pixel is the pair's first, at t2, or its second, at t1; the previous line's latch, the current one's on its first pixel)
+	wire  [13:0] m_pu = wf[9] ? ro_cu : ro_pu, m_pv = wf[9] ? ro_cv : ro_pv;
+	wire  [13:0] m_cu = wc0[9] ? ts2_u[15:2] : t1_u[15:2], m_cv = wc0[9] ? ts2_v[15:2] : t1_v[15:2];
+	wire  [14:0] m_su = adif(m_cu, m_pu), m_sv = adif(m_cv, m_pv);
+	wire         m_c = !wp[9] && (wc0[9] || (wc0[8] && m_in));
+	wire  [14:0] m_roy = m_c ? (m_su > m_sv ? m_su : m_sv) : wt[9] ? 15'd0 : ro_y;
 	wire  [14:0] m_ro = m_pd > m_roy ? m_pd : m_roy;   // D = max(pair D, RO_Y); LOD = log2 D - 4, at most 3
 	wire  [1:0]  m_lod = m_ro[14:7] != 8'd0 ? 2'd3 : m_ro[6] ? 2'd2 : m_ro[5] ? 2'd1 : 2'd0;
+`ifndef TE_MIPMAP
+	// (without mip-maps the level path decides min or mag alone: D and RO_Y count only as "a texel or more", one bit each, from one
+	// subtractor a coordinate: |a - b| >= 16 at 1/16 texel)
+	function automatic logic ge16(input logic [13:0] da, input logic [13:0] db);
+		logic [14:0] d;
+		d = {1'b0, da} - {1'b0, db};
+		return d[14] ? !(d[13:4] == 10'h3ff && d[3:0] != 4'h0) : d[13:4] != 10'h0;
+	endfunction
+	logic        pd_g, ro_g;
+	wire         m_pg = wp[9] ? pd_g : m_in ? ge16(ts2_u[15:2], t1_u[15:2]) || ge16(ts2_v[15:2], t1_v[15:2]) : wf[9] || pd_g;
+	wire         m_rg = m_c ? ge16(m_cu, m_pu) || ge16(m_cv, m_pv) : !wt[9] && ro_g;
 `endif
-	logic        v1_zc;
+	logic        v1_zc, v1_k, v1_e2;
 	logic [15:0] v1_w16;
 	logic [22:0] v1_wd;                 // (its decoded value, zdec)
 	logic [27:0] v1_z, v1_d, v1_s;
@@ -1215,25 +1536,39 @@ module m2_te (
 	wire  [22:0] zq_d = zdec(z_q);
 	logic        zp, zb;
 	always_comb
-		if (!v1_zc) begin zp = 1'b1; zb = 1'b0; end
+		if (!v1_k) begin zp = 1'b0; zb = 1'b0; end
+		else if (!v1_zc) begin zp = 1'b1; zb = 1'b0; end
 		else if (v1_wd > zq_d) begin zp = db_zctl[0]; zb = db_zctl[1]; end
 		else if (v1_wd == zq_d) begin zp = db_zctl[2]; zb = db_zctl[3]; end
 		else begin zp = db_zctl[4]; zb = db_zctl[5]; end
-	wire         v1_ok = v1_v && (zp || zb);
+	// (a textured pixel goes on whatever the Z test says: its texels are fetched; it writes nothing unless zp, zb. Only a span's last two
+	// pixels (and the phantom) can leave their words in the lanes: every earlier one's are replaced within its span, the lanes
+	// alternating pixel by pixel and a bilinear pixel loading both. So a clipped or Z-rejected textured pixel before them needn't go
+	// on: the same held words, without the clocks)
+	// Status ZFuncStat and ALUStat (CPUST, below): a pixel the Z test rejects sets ZFuncStat and, blended, ALUStat, unless another discard
+	// takes it (FZ-35S privprobe 2d: Z-discarded pixels set both, 2e: alpha-0 discarded ones nothing). The chip sends every pixel down the
+	// blender; here a rejected one goes on only where its answer can still matter: blending or one of the three discards on (st_flow).
+	// Otherwise its Z answer goes into Status here (st_zf1) and it is dropped as before. zf_v: its answer, > = < (bits 1, 2, 3)
+	wire         st_flow = blen || db_discard[2:0] != 3'd0;
+	wire  [2:0]  zf_v = (v1_k && v1_zc) ? {v1_wd < zq_d, v1_wd == zq_d, v1_wd > zq_d} : 3'd0;
+	wire  [2:0]  st_zf1 = (v1_v && pu && !st_flow) ? zf_v : 3'd0;    // (pu: the clock the pixel moves on, its Z read's word here)
+	wire         v1_ok = v1_v && (zp || zb || (t_tex && v1_e2) || (st_flow && v1_k));
 
 	// what later stages want of the walker's, in order: the iterated colour; the source's address and the dither's place; the rest
 	logic [4:0]  fw, fa_r, fb_r, fc_r;
 	wire         f_push = v1_ok && pu;
 	logic [31:0] fa_q, fb_q;
-	logic [74:0] fc_q;
+	logic [77:0] fc_q;
 	te_ram #(.W(32), .AW(5)) fifo_a (.clk, .we(f_push), .wa(fw), .wd(v1_c), .re(pe), .ra(fa_r), .rd(fa_q));
 	te_ram #(.W(32), .AW(5)) fifo_b (.clk, .we(f_push), .wa(fw), .wd({v1_dx, v1_s}), .re(pe), .ra(fb_r), .rd(fb_q));
-	te_ram #(.W(75), .AW(5)) fifo_c (.clk, .we(f_push), .wa(fw), .wd({v1_four, zp, zb, v1_w16, v1_d, v1_z}), .re(pe), .ra(fc_r), .rd(fc_q));
+	te_ram #(.W(78), .AW(5)) fifo_c (.clk, .we(f_push), .wa(fw), .wd({zf_v, v1_four, zp, zb, v1_w16, v1_d, v1_z}), .re(pe), .ra(fc_r), .rd(fc_q));
 
 	always_ff @(posedge clk)
 		if (pu)
 		begin
 			v1_zc <= zon && !zclip;
+			v1_k <= v0_ok && !hg_hit;   // (a pixel the clips keep: one that only fetches writes nothing; nor the one the interlock stops at)
+			v1_e2 <= wk_lr ? px + 14'sd2 >= pxe : px - 14'sd2 <= pxe;   // (its span's last two, or the phantom: pxe is one past the last)
 			v1_four <= v0_four;
 			v1_w16 <= w16;
 			v1_wd <= zdec(w16);
@@ -1263,109 +1598,57 @@ module m2_te (
 `endif
 			u_r <= 37'(u_c[4]) * 37'(w_inv);
 			v_r <= 37'(v_c[4]) * 37'(w_inv);
-`ifdef TE_MIPMAP
-			t0_u <= persp_off ? u_c[5] : u_sh[42:27];
-			t0_v <= persp_off ? v_c[5] : v_sh[42:27];
-`else
-			t0_u <= persp_off ? {u_c[5][13:0], 2'b00} : u_sh[42:27];   // (1/64 for the pair divide; the 1/16 bits as before)
-			t0_v <= persp_off ? {v_c[5][13:0], 2'b00} : v_sh[42:27];
-`endif
-			t1_u <= t0_u; t1_v <= t0_v;
-`ifdef TE_MIPMAP
-`ifdef TE_DIV_PIXEL
-			ts2_u <= t1_u; ts2_v <= t1_v;
-`else
-			// The divide once a pixel pair (FZ-35S RESULTS_11.md, pg_01: 1,504 / 1,528): pairs from the span's first pixel, the pair's first
-			// pixel divided at its left edge, held to 1/64 texel; its second = floor((U64(first) + U64(the next pair's first)) / 2), shown
-			// at 1/16; a span's last pair's second its own divide. Here the second's divide is replaced as it moves on, its first ahead of it
-			// (ts2) and the next pair's first behind it (t0); the level path takes the first pixels' own (m_d2). Affine pixels as they are.
-			// TE_DIV_PIXEL: every pixel its own divide, as before
-			if (!persp_off && wp[8] && wk[8] && !wf[8] && wk[9] && wk[7] && !wf[7])
+			// (one coordinate a pixel at 1/64 texel, perspective or not)
+			t0_u <= t0n_u; t0_v <= t0n_v;
+			// The divide once a pixel pair (FZ-35S RESULTS_11.md, pg_01): pairs from the span's first pixel, the pair's first pixel divided
+			// at its left edge, held to 1/64 texel; its second = floor((U64(first) + U64(the next pair's first)) / 2), a span's last pair's
+			// second its own. With perspective off too (FZ-35S texa R3: one coordinate evaluator a pair; xa_01). Formed as the second
+			// moves from t0 to t1: its first at t1, the next pair's first going into t0, so t1 and t2 hold the coordinates as shown
+			if (wp[7] && wk[7] && !wf[7] && wk[8] && wk[6] && !wf[6])
 			begin
-				ts2_u <= 16'((17'(ts2_u) + 17'(t0_u)) >> 1);
-				ts2_v <= 16'((17'(ts2_v) + 17'(t0_v)) >> 1);
+				t1_u <= 16'((17'(t1_u) + 17'(t0n_u)) >> 1);
+				t1_v <= 16'((17'(t1_v) + 17'(t0n_v)) >> 1);
 			end
-			else begin ts2_u <= t1_u; ts2_v <= t1_v; end
-`endif
+			else begin t1_u <= t0_u; t1_v <= t0_v; end
+			ts2_u <= t1_u; ts2_v <= t1_v;
 			tu <= ts2_u[15:2]; tv <= ts2_v[15:2];
 			wl <= {wl[8:1], v0_go && v0_lat};
-`ifdef TE_PAIR_ABS
-			wp <= {wp[8:1], wk_lr ? px[0] : !px[0]};    // (a pair's second: odd x left to right, even right to left)
-`else
-			// (pairs from the span's first pixel in scan order, as the divide's: FZ-35S RESULTS_11.md section 7, xwo_01, all 120 rows;
-			// TE_PAIR_ABS: by absolute x, an earlier form)
+			// (pairs from the span's first pixel in scan order, as the divide's: FZ-35S RESULTS_11.md section 7, xwo_01, all 120 rows)
 			wp <= {wp[8:1], k_par};
-`endif
 			wc0 <= {wc0[8:1], v0_go && v0_c0};
-`ifdef TE_ROWSTEP_OLD
-			wc1 <= {wc1[8:1], v0_go && v0_c1};
-`endif
 			wt <= {wt[8:1], v0_go && vl_tri};
-			// the pixel at t0
-			if (wk[7])
-			begin
-				if (wf[7]) begin ro_pu <= ro_cu; ro_pv <= ro_cv; end
-				if (wl[7]) begin ro_cu <= t0_lu; ro_cv <= t0_lv; end
-			end
-			rs_n <= m_su > m_sv ? m_su : m_sv;
-			rs_x <= rs_n;
-			// the pixel at t1 and the next one (a texture without levels: the step as a build without mip-maps has it)
-			h_x <= m_hu > m_hv2 ? m_hu : m_hv2;
-			h_xv <= wk[8] && wk[7] && !wf[7];
-			// the pixel at t2 (every pixel: RO_Y can change at any). Without levels (LODMAX 0) min or mag from the pair's D alone (FZ-35S,
-			// qtrihw v3 page 27; the M2 emulator's lod_calc). The weight w = ((4 D >> LOD) - 64) & 0x3E, five bits (FZ35S_v5 clause 8).
+			// the pixel at t2 (every pixel: RO_Y can change at any). The weight w = ((4 D >> LOD) - 64) & 0x3E, five bits (FZ35S_v5 clause 8).
 			if (wk[9])
 			begin
-				ro_y <= m_roy_n;
+				if (wf[9]) begin ro_pu <= ro_cu; ro_pv <= ro_cv; end
+				if (wl[9]) begin ro_cu <= ts2_u[15:2]; ro_cv <= ts2_v[15:2]; end
+				ro_y <= m_roy;
 				pd <= m_pd;
-				t_min <= (lodmax != 2'd0 ? m_ro : m_pd) >= 15'd16;
-				t_inr <= lodmax != 2'd0 && m_ro >= 15'd16 && m_lod < lodmax;
+`ifdef TE_MIPMAP
+				t_min <= m_ro >= 15'd16;
 				t_lod <= m_lod;
+				t_inr <= lodmax != 2'd0 && m_ro >= 15'd16 && m_lod < lodmax;
 				// Past the coarsest level (t_two: when the min field's bit 0 is set) the weight is w = ((4 D >> LODMAX) - 64) & 0x3E, the low bits
 				// only, so it wraps past the next power of two (FZ-35S, qtrihw v7 section 3, v8 parts B and C: LODMAX 1-3); at LODMAX 0 from the
 				// pair's D alone, magnified pixels included (serialhw RESULTS_01.md 2a)
 				t_pc <= m_lod >= lodmax;
 				t_bl <= m_lod < lodmax ? 6'({m_ro, 2'b00} >> m_lod) & 6'h3e : 6'({lodmax == 2'd0 ? m_pd : m_ro, 2'b00} >> lodmax) & 6'h3e;
-			end
 `else
-`ifdef TE_DIV_PIXEL
-			tu <= t1_u[15:2]; tv <= t1_v[15:2];
-`else
-			// The divide once a pixel pair, as the builds with mip-maps (FZ-35S RESULTS_11.md, pg_01): a pair's second, not its span's last,
-			// = floor((U64(its first) + U64(the next pair's first)) / 2): its first just ahead (tp), the next pair's first behind it (t0)
-			if (!persp_off && wp[8] && wk[8] && !wf[8] && wk[9] && wk[7] && !wf[7])
-			begin
-				tu <= 14'((17'(tp_u) + 17'(t0_u)) >> 3);
-				tv <= 14'((17'(tp_v) + 17'(t0_v)) >> 3);
-			end
-			else begin tu <= t1_u[15:2]; tv <= t1_v[15:2]; end
-			tp_u <= t1_u; tp_v <= t1_v;
+				ro_g <= m_rg;
+				pd_g <= m_pg;
+				t_min <= m_pg || m_rg;
+				t_lod <= 2'd0;
 `endif
-			// min or mag from the pixel pair's step (the pixel at t1, its pair's second at t0; a pair's second, a lone last pixel: the pair's D
-			// kept in pd; a one-pixel span 0)
-			wp <= {wp[8:1], k_par};
-			if (wk[8])
-			begin
-				logic [14:0] au, av, tstep, d;    // (15 bits: the step's magnitude, -16384's too)
-				au = t_du[14] ? 15'(-t_du) : t_du;
-				av = t_dv[14] ? 15'(-t_dv) : t_dv;
-				tstep = au > av ? au : av;
-				d = !wp[8] && wk[7] && !wf[7] ? tstep : wf[8] ? 15'd0 : pd;
-				pd <= d;
-				t_min <= d >= 15'd16;
 			end
-			t_lod <= 2'd0;
-`endif
 			wk <= {wk[8:1], v0_go};
 			wf <= {wf[8:1], v0_go && wk_first};
+			wph <= {wph[8:1], v0_ph};
+			w4 <= {w4[8:1], v0_four};
+			t_f4 <= w4[9];
+			t_wp <= wp[9]; t_last <= !(wk[8] && !wf[8]); t_ph <= wph[9]; t_fst <= wf[9];
 
-`ifdef TE_MIPMAP
 			u_c[0] <= persp_off ? 16'(uw_in >> (np_sh - 5'd2)) : u_nv[22:7];
 			v_c[0] <= persp_off ? 16'(vw_in >> (np_sh - 5'd2)) : v_nv[22:7];
-`else
-			u_c[0] <= persp_off ? 16'(uw_in >> np_sh) : u_nv[22:7];
-			v_c[0] <= persp_off ? 16'(vw_in >> np_sh) : v_nv[22:7];
-`endif
 			us_c[0] <= u_ns; vs_c[0] <= v_ns; ws_c[0] <= w_lz;
 			for (int i = 1; i < 6; i++)
 			begin
@@ -1377,23 +1660,23 @@ module m2_te (
 	// ---- texels: four asked for in T, a stage a clock from there -----------------------------------------------------------
 	logic        tk_i;
 `ifdef TE_QTRI
-	logic [2:0]  tk;                    // (the pixel's clock at T: 0, 1, a quasi-trilinear one's 2, 3, two bilinear samples' 4, 5)
+	logic [2:0]  tk;                    // (the pixel's clock at T: 0, 1, a quasi-trilinear one's 2, 3)
 	assign       tk_i = tk == 3'd1;
-	wire         tk_last = t_bb ? tk == 3'd5 : t_qt ? tk == 3'd3 : tk[0];
-	// (the level of this clock's bilinear sample, and of a quasi-trilinear pixel's point sample: two bilinear samples, A's at 0 and 1,
-	// B's at 2 and 3; one, A's or B's)
-	wire  [1:0]  t_lvn = t_lodc + 2'(t_bb ? tk[2:1] != 2'd0 : t_qt && !t_qa), t_lvo = t_lodc + 2'(t_qt && t_qa);
+	wire         tk_last = t_qt ? tk == 3'd3 : tk[0];
+	// (the level of this clock's bilinear sample, and of a quasi-trilinear pixel's point sample: A's or B's)
+	wire  [1:0]  t_lvn = t_lodc + 2'(t_qt && !t_qa), t_lvo = t_lodc + 2'(t_qt && t_qa);
 `else
 	wire         tk_last = tk_i;
 	wire  [1:0]  t_lvn = t_lodc;
 `endif
 	// (a sample with no fractions, or a point sample, is its one texel: much of what's drawn is copied, one to one)
 	wire  [13:0] tu_l = tu >> t_lvn, tv_l = tv >> t_lvn;   // (for the fractions)
-	wire         t_one = !t_lin && !t_qt && !t_bb && (!t_bil || (tu_l[3:0] == 4'd0 && tv_l[3:0] == 4'd0));
+	// (a span's last pixel, bilinear, takes its two clocks even with no fraction: its second row is the lanes' words)
+	wire         t_one = !t_lin && !t_qt && (!t_bil || (tu_l[3:0] == 4'd0 && tv_l[3:0] == 4'd0 && !(t_last && t_tex)));
 `ifdef TE_QTRI
-	wire  [1:0]  p_lod = t_qt ? (tk[1] ? t_lvo : t_lvn) : t_bb ? t_lvn : t_lodc + 2'(t_lin && tk_i);
+	wire  [1:0]  p_lod = t_qt ? (tk[1] ? t_lvo : t_lvn) : t_lodc + 2'(t_lin && tk_i);
 	// (this clock's texels are a bilinear sample's, and its second row)
-	wire         t_bp = t_qt ? !tk[1] : t_bb ? !tk[2] : t_bil;
+	wire         t_bp = t_qt ? !tk[1] : t_bil;
 	wire         t_r2 = t_bp && tk[0];
 `else
 	wire  [1:0]  p_lod = t_lodc + 2'(t_lin && tk_i);    // (the level of this clock's texels: a blended pixel's second is the next level's)
@@ -1414,14 +1697,6 @@ module m2_te (
 	logic [20:0] a3_vo;
 	logic [1:0]  a2_lod, a3_lod;
 	logic [23:0] a4_base;               // the level's place in TRAM, beside a4_off
-	wire  [13:0] t_st = 14'h10 << t_lvn;     // the next texel, in LOD 0's
-	wire  [13:0] ku = tu + t_st;
-`ifdef TE_QTRI
-	wire  [13:0] kv = tv + (t_r2 ? t_st : 14'h0);
-`else
-	wire  [13:0] kv = tv + (tk_i && !t_lin ? t_st : 14'h0);
-`endif
-	wire  [9:0]  k_u0 = (tu[13:4] & umask) >> p_lod, k_u1 = (ku[13:4] & umask) >> p_lod, k_v0 = (kv[13:4] & vmask) >> p_lod;
 	wire  [10:0] uw_l = (11'(umax) + 11'd1) >> p_lod, vw_l = (11'(vmax) + 11'd1) >> p_lod;   // the level's size
 	logic        a2_x;                  // (the sample is X: its rows 8 x the coarsest level's width apart, RESULTS_11.md section 2)
 	wire  [10:0] uw_a2n = 11'(umax) + 11'd1;                       // (the texture's width, 11 bits)
@@ -1433,12 +1708,139 @@ module m2_te (
 `else
 	wire         t_xs = 1'b0;
 `endif
+	// The texel's coordinate at its level, and the bilinear sample's next (+1 at the level), clamped to the level's size from UVMAX first,
+	// (UVMAX + 1) << (LODMAX - LOD) texels, then masked (FZ-35S, texa R1, texa2 CLMP: 50 separating cells; against
+	// the text of BDA 6.8.3.4.3, mask then clamp). In LOD 0's whole texels, 11 bits so the +1 past 1023 doesn't wrap: a coordinate at or past
+	// u_full takes u_full - 1, which is the level's last texel at any level up to LODMAX. X past the coarsest level at LODMAX 0-2 has none
+	// (t_xs, as before). The level's own clamp after the mask stays (te_fetch, a2_v0)
+	wire  [10:0] t_st = 11'd1 << t_lvn;     // the next texel, in LOD 0's
+`ifdef TE_QTRI
+	wire         t_nv = t_r2;
+`else
+	wire         t_nv = tk_i && !t_lin;
+`endif
+	wire  [10:0] kc_u0 = {1'b0, tu[13:4]}, kc_u1 = kc_u0 + t_st, kc_v0 = {1'b0, tv[13:4]} + (t_nv ? t_st : 11'd0);
+	function automatic logic [9:0] kclamp(input logic [10:0] k, input logic [13:0] full, input logic [9:0] m, input logic [1:0] l, input logic nc);
+		logic [13:0] c;
+		c = (!nc && 14'(k) >= full) ? full - 14'd1 : 14'(k);
+		return (10'(c) & m) >> l;
+	endfunction
+	wire  [9:0]  k_u0 = kclamp(kc_u0, u_full, umask, p_lod, t_xs), k_u1 = kclamp(kc_u1, u_full, umask, p_lod, t_xs),
+	             k_v0 = kclamp(kc_v0, v_full, vmask, p_lod, t_xs);
 	wire  [9:0]  umax_l = t_xs ? 10'h3ff : 10'(uw_l - 11'd1), vmax_l = t_xs ? 10'h3ff : 10'(vw_l - 11'd1);
 	logic [32:0] d3_a, d3_b;
+	// The two lanes' held words (rule R'): the TRAM word of each lane's last real read. Point sampled: a pixel's lane by its place from its
+	// span's first pixel (t_wp), from fetch_a; a span's lone last pixel's partner (the phantom, t_ph) fetches one step on into lane 1.
+	// Bilinear: lane 0 T[u, v+1] (fetch_a, the second row's clock), lane 1 T[u+1, v+1] (fetch_b); a quasi-trilinear pixel's bilinear
+	// sample, two bilinear samples' second, the same. Two levels point sampled: lane 0 LODn, lane 1 LODn+1 (fetch_a, both clocks). Loaded
+	// beside d1 (the word read is there, w_q), cleared by a reset and by Disable Texture. A pixel without a lookup takes its texel from
+	// its lane's word (h_sel, fetch_a only: such a pixel is point sampled, fetch_b's texel unused).
+	logic [31:0] hw0, hw1;
+	logic [31:0] hv0, hv1;              // (rule UP-U5, WINP: the word after each lane's held word, and whether its depth is a power of
+	logic        hp0, hp1;              // two: then its window's second word is the held word again, below)
+	logic [31:0] wq_a, wq_b, wq2_a, wq2_b;
+	logic        wp_a, wp_b;
+	logic        a1_l0, a2_l0, a3_l0, a4_l0, a5_l0, a1_l1, a2_l1, a3_l1, a4_l1, a5_l1;
+	logic        a1_ln, a2_ln, a3_ln, a4_ln, a5_ln;
+	logic        a1_ph, a2_ph, a3_ph, a4_ph, a5_ph;     // (a phantom's read: it loads the held word, not the lane's unpacker register)
+	wire         t_pv = v9_v && t_tex;
+`ifdef TE_QTRI
+	wire         t_lpt = t_pv && !t_bil && !t_lin && !t_qt;
+	wire         t_lb2 = t_pv && !t_ph && ((t_bil && !t_one && !t_lin && !t_qt && tk == 3'd1) || (t_qt && tk == 3'd1));
+	wire         t_ll0 = t_pv && !t_ph && t_lin && tk == 3'd0, t_ll1 = t_pv && !t_ph && t_lin && tk == 3'd1;
+`else
+	wire         t_lpt = t_pv && !t_bil && !t_lin;
+	wire         t_lb2 = t_pv && !t_ph && t_bil && !t_one && !t_lin && tk_i;
+	wire         t_ll0 = t_pv && !t_ph && t_lin && !tk_i, t_ll1 = t_pv && !t_ph && t_lin && tk_i;
+`endif
+	// The two units are the chip's two TRAM ports (Bulldog ASIC Specification (1995) 6.8.4 figure 6.8.19: one dual-port TRAM, Adr0 / DO0 and Adr1 / DO1,
+	// one unpacker giving TDta0 and TDta1; the PIP's two lookups for two pixels a clock): fetch_a is port 0, fetch_b port 1,
+	// in every clock. A lane is a port: point sampled the pair's first pixel is port 0's, its second port 1's; bilinear T[u] and
+	// T[u+1]; two levels LODn and LODn+1. Each lane's held words, window, unpacker register and last word address are its port's
+	// alone. t_pair: this clock's two texels are a bilinear sample's (port 1 at u + 1); otherwise port 1 reads the pixel's own
+	// texel and t_sb says the pixel is port 1's (its lane: a linear pixel's second clock, else the pair's second). The core draws
+	// one pixel a clock, so such a clock's texel is taken from its port (d3_t, below)
+`ifdef TE_QTRI
+	wire         t_pair = t_bp && !t_one;
+`else
+	wire         t_pair = t_bil && !t_one;
+`endif
+	wire         t_sb = !t_pair && (t_lin ? tk_i : t_wp);
+	logic        a1_sb, a2_sb, a3_sb, a4_sb, a5_sb, d0_sb, d1_sb, d2_sb;
+	wire  [20:0] lt_a;
+	// The two lanes' unpacker output registers (rule UP-U4 / U4r): each the lane's unpacker output as its last real read left it,
+	// loaded as the held words are (the same lanes, a clock later: the unpacker's output is d1), so a texel's bits before its
+	// word read what the lane's register keeps. Nothing clears them but a reset (FZ-35S holes19: they survive SYNC, loads, format
+	// changes and draws; a lone last pixel's phantom partner does not load them: holes19 PH 25 / 0). The lane of the texel in d1: a6_*
+	logic [31:0] ur0, ur1, y_a, y_b;
+	logic        a6_l0, a6_l1, a6_ln, a6_ph;
+	// Rule UP-U5, WINP (FITTED after FZ-35S holes27; holes5 E6 / E7, holes8 Ut2, holes11 0 px): each lane keeps a two-word window from
+	// its last real read, the texel's word (hw0, hw1) and, for a depth that is not a power of two, the next word, else that word again
+	// (hv0, hv1). A lookup-off pixel drives its address, texel u0 + 2 of the last textured span (u0 its left texel: lt_*), and the right
+	// pixel of a pair one word further when the two lanes' last reads were in different words (U5b: hwa0 / hwa1 the lanes' last read
+	// word addresses; "right": the pair's second left to right, its first right to left); the TRAM is not read (holes27: no rewrite
+	// after the last real read is seen): the texel comes out of the lane's window, the address's word against the window's first by
+	// its parity (a 6-bit select round the 64 bits), and the lane's unpacker register is loaded. Its DSB is that texel's SSB (colour
+	// and alpha stay iterated). OPEN: I8 S texels that cross the word boundary (holes27 main 13 px). The reading from the TRAM
+	// (U5 as first written) is refuted by holes27
+	logic [11:0] hwa0, hwa1, wa_a, wa_b;
+	logic        a1_ho, a2_ho, a3_ho, a4_ho, a5_ho, a6_ho, a1_lt, a2_lt;
+	// (U5b by port: the right pixel of a pair is lane 1 left to right, lane 0 right to left, so each unit knows its own; a four pixel
+	// loads both lanes' unpacker registers: a1_hb .. a6_hb)
+	logic        a1_32a, a2_32a, a3_32a, a1_32b, a2_32b, a3_32b;
+	logic        a1_hb, a2_hb, a3_hb, a4_hb, a5_hb, a6_hb;
+	wire         u5_on = 1'b1;
 	te_fetch fetch_a (.clk, .pe, .ld_tram, .ld_two, .ld_ta, .ld_pip, .ld_pa, .ld_d, .ld_d2, .r_pip, .r_a(r_reg[7:0]), .r_d,
-		.u(k_u0), .umax(umax_l), .vo(a3_vo), .lod0(a4_base), .exp(tm_exp), .pip_c(tm_pip), .c0(tm_c0), .c1(tm_c1), .o(d3_a));
+		.u(k_u0), .umax(umax_l), .vo(a3_vo), .lod0(a4_base), .exp(tm_exp), .pip_c(tm_pip), .c0(tm_c0), .c1(tm_c1), .o(d3_a),
+		.w_q(wq_a), .w_q2(wq2_a), .h_sel(t_held), .h_w(hw0), .h_w2(hv0), .h_p2(hp0), .w_p2(wp_a), .h_a0(hwa0[0]), .r_in(ur0), .y_o(y_a),
+		.lt_ld(a2_lt), .lt_o(lt_a), .lt_use(a2_ho), .lt_i(lt_a), .lt_32(a3_32a),
+		.c_on(cpu_ton), .c_ra(pre_a[13:3]), .c_odd(pre_a[2]),
+		.w_ad(wa_a));
+	// verilator lint_off PINCONNECTEMPTY
 	te_fetch fetch_b (.clk, .pe, .ld_tram, .ld_two, .ld_ta, .ld_pip, .ld_pa, .ld_d, .ld_d2, .r_pip, .r_a(r_reg[7:0]), .r_d,
-		.u(k_u1), .umax(umax_l), .vo(a3_vo), .lod0(a4_base), .exp(tm_exp), .pip_c(tm_pip), .c0(tm_c0), .c1(tm_c1), .o(d3_b));
+		.u(t_pair ? k_u1 : k_u0), .umax(umax_l), .vo(a3_vo), .lod0(a4_base), .exp(tm_exp), .pip_c(tm_pip), .c0(tm_c0), .c1(tm_c1), .o(d3_b),
+		.w_q(wq_b), .w_q2(wq2_b), .h_sel(t_held), .h_w(hw1), .h_w2(hv1), .h_p2(hp1), .w_p2(wp_b), .h_a0(hwa1[0]), .r_in(ur1), .y_o(y_b),
+		.lt_ld(1'b0), .lt_o(), .lt_use(a2_ho), .lt_i(lt_a), .lt_32(a3_32b),
+		.c_on(1'b0), .c_ra(11'd0), .c_odd(1'b0),
+		.w_ad(wa_b));
+	// verilator lint_on PINCONNECTEMPTY
+	// (the texel of a clock with one: its port's; and the other port's, for a four pixel's other lane)
+	wire  [32:0] d3_t = d2_sb ? d3_b : d3_a;
+	wire         d3_os = d2_sb ? d3_a[32] : d3_b[32];
+	// (rule CPU-TRAM: fetch_a's TRAM port for a CPU read of the TRAM's addresses when the TE is stopped and nothing is in its pipeline;
+	// the word big-endian, as the CPU reads memory: TRAM keeps memory's bytes in the lanes' order, the first in bits 7:0)
+	assign       cpu_ton = st == I_STOP && !p_any && pre_a[19];
+	assign       cpu_tq = {wq_a[7:0], wq_a[15:8], wq_a[23:16], wq_a[31:24]};
+
+	always_ff @(posedge clk)
+		if (rst || m_dtext) begin hw0 <= 32'h0; hw1 <= 32'h0; hv0 <= 32'h0; hv1 <= 32'h0; hp0 <= 1'b0; hp1 <= 1'b0; end
+		else if (pe)
+		begin
+			if (a5_l0) begin hw0 <= wq_a; hv0 <= wq2_a; hp0 <= wp_a; end
+			if (a5_l1) begin hw1 <= wq_b; hv1 <= wq2_b; hp1 <= wp_b; end
+		end
+	always_ff @(posedge clk)
+		if (rst)
+		begin
+			ur0 <= 32'h0; ur1 <= 32'h0; a6_l0 <= 1'b0; a6_l1 <= 1'b0; a6_ln <= 1'b0; a6_ph <= 1'b0;
+			hwa0 <= 12'h0; hwa1 <= 12'h0;
+			a1_ho <= 1'b0; a2_ho <= 1'b0; a3_ho <= 1'b0; a4_ho <= 1'b0; a5_ho <= 1'b0; a6_ho <= 1'b0; a1_lt <= 1'b0; a2_lt <= 1'b0;
+			a1_32a <= 1'b0; a2_32a <= 1'b0; a3_32a <= 1'b0; a1_32b <= 1'b0; a2_32b <= 1'b0; a3_32b <= 1'b0;
+			a1_hb <= 1'b0; a2_hb <= 1'b0; a3_hb <= 1'b0; a4_hb <= 1'b0; a5_hb <= 1'b0; a6_hb <= 1'b0;
+		end
+		else if (pe)
+		begin
+			a1_ho <= u5_on && v9_v && t_held; a2_ho <= a1_ho; a3_ho <= a2_ho; a4_ho <= a3_ho; a5_ho <= a4_ho; a6_ho <= a5_ho;
+			a1_lt <= u5_on && t_lpt && !t_ph && (wk_lr ? t_fst : 1'b1); a2_lt <= a1_lt;
+			a1_32a <= u5_on && v9_v && t_held && !wk_lr && hwa0 != hwa1; a2_32a <= a1_32a; a3_32a <= a2_32a;
+			a1_32b <= u5_on && v9_v && t_held && wk_lr && hwa0 != hwa1; a2_32b <= a1_32b; a3_32b <= a2_32b;
+			a1_hb <= u5_on && v9_v && t_held && t_f4; a2_hb <= a1_hb; a3_hb <= a2_hb; a4_hb <= a3_hb; a5_hb <= a4_hb; a6_hb <= a5_hb;
+			if (a5_l0) hwa0 <= wa_a;
+			if (a5_l1 && !a5_ph) hwa1 <= wa_b;
+			a6_l0 <= a5_l0; a6_l1 <= a5_l1; a6_ln <= a5_ln; a6_ph <= a5_ph;
+			if (a6_l0 || (a6_ho && (!a6_ln || a6_hb))) ur0 <= y_a;
+			if ((a6_l1 && !a6_ph) || (a6_ho && (a6_ln || a6_hb))) ur1 <= y_b;
+		end
 
 	// the first two, then all four for the channels to work through while the next pixel's arrive
 	logic [32:0] tx [0:1];
@@ -1458,7 +1860,7 @@ module m2_te (
 `ifdef TE_QTRI
 			// (the pass that blends: a quasi-trilinear pixel's second, its bilinear result fed back as A or B (swapped: B); two bilinear
 			// samples' third, the first's result as A, the second's fed back as B)
-			a1_f <= t_bb && tk[2] ? {3'b111, 1'b0, 4'h0, 1'b0, t_bl} : t_qt && tk[1] ? {2'b01, !t_qa, 1'b0, 4'h0, 1'b0, t_bl}
+			a1_f <= t_qt && tk[1] ? {2'b01, !t_qa, 1'b0, 4'h0, 1'b0, t_bl}
 				: t_lin ? {4'b0001, 4'h0, 1'b0, t_bl} : t_bp ? {4'b0000, tu_l[3:0], 1'b0, tv_l[3:0], 2'b00} : 15'h0;
 `else
 			a1_f <= t_lin ? {1'b1, 4'h0, 1'b0, t_bl} : t_bil ? {1'b0, tu_l[3:0], 1'b0, tv_l[3:0], 2'b00} : 12'h000;
@@ -1473,14 +1875,15 @@ module m2_te (
 			a2_x <= 1'b0;
 `endif
 			a3_lod <= a2_lod;
-			a4_base <= a3_lod == 2'd0 ? tm_lod0[23:0] : a3_lod == 2'd1 ? tm_lod1[23:0] : a3_lod == 2'd2 ? tm_lod2[23:0] : tm_lod3[23:0];
+			// (LODBASE's low two bits aren't wired: a texture starts on a word, FZ-35S dsb3's B2 cells)
+			a4_base <= {a3_lod == 2'd0 ? tm_lod0[23:2] : a3_lod == 2'd1 ? tm_lod1[23:2] : a3_lod == 2'd2 ? tm_lod2[23:2] : tm_lod3[23:2], 2'b00};
 			a3_f <= a2_f;
 			a4_f <= a3_f;
 			a5_f <= a4_f;
 			d0_f <= a5_f;
 			d1_f <= d0_f;
 			d2_f <= d1_f;
-			if (d2_v && !d2_l) begin tx[0] <= d3_a; tx[1] <= d3_b; end
+			if (d2_v && !d2_l) begin tx[0] <= d3_t; tx[1] <= d3_b; end
 			if (d2_l)
 			begin
 				// (a quasi-trilinear pixel's second load keeps bk[0], the bilinear's floor texel: its SsB)
@@ -1490,7 +1893,7 @@ module m2_te (
 `else
 				bk[0] <= tx[0];
 `endif
-				bk[1] <= tx[1]; bk[2] <= d3_a; bk[3] <= d3_b;
+				bk[1] <= tx[1]; bk[2] <= d3_t; bk[3] <= d3_b;
 				bk_lin <= d2_f[11];
 				bk_uf <= d2_f[10:7];
 				bk_wv <= d2_f[6:0];
@@ -1534,8 +1937,9 @@ module m2_te (
 	// a one-texel sample's way round all that, the same number of clocks; whichever pixels are near it, it's between what they use
 	logic [2:0]  one_ra;
 	wire  [2:0]  one_wa = one_ra + 3'd2;
-	logic [32:0] one_q;
-	te_ram #(.W(33), .AW(3)) one_d (.clk, .we(pe), .wa(one_wa), .wd(d3_a), .re(pe), .ra(one_ra), .rd(one_q));
+	logic [33:0] one_q;
+	logic        tso_c;
+	te_ram #(.W(34), .AW(3)) one_d (.clk, .we(pe), .wa(one_wa), .wd({d3_os, d3_t}), .re(pe), .ra(one_ra), .rd(one_q));
 	always_ff @(posedge clk)
 		if (pe)
 		begin
@@ -1565,7 +1969,7 @@ module m2_te (
 `else
 			ts_c <= {ts_c[1:0], bk_lin ? (bk_wv[5] ? bk[2][32] : bk[0][32]) : bk[0][32]};
 `endif
-			if (e3_o) ts_c[2] <= one_q[32];
+			if (e3_o) begin ts_c[2] <= one_q[32]; tso_c <= one_q[33]; end
 			one_ra <= one_ra + 3'd1;
 		end
 `ifdef TE_LODDEBUG
@@ -1588,7 +1992,9 @@ module m2_te (
 	wire  [7:0]  bt = t_look ? bl_oa[BL_S +: 8] : 8'h0;
 `endif
 	wire  [7:0]  at = t_look ? bl_ob[BL_S +: 8] : 8'h0;
+	// (no lookup: the PIP stage's SSB for the held texel; Disable Texture: 0, the mapper in reset)
 	wire         ts = t_look && ts_c[2];
+	wire         tso = t_look && tso_c;     // (the other lane's, for a four pixel: tso .. dsbo8)
 
 	// ---- the texture blend: T1, T2 ------------------------------------------------------------------------------------------
 	logic        e1_v, e2_v, e3_v, e4_v, t2_v, t3_v, t4_v, t5_v, t6_v, t7_v, t8_v;
@@ -1605,7 +2011,7 @@ module m2_te (
 			3'd3: return t;
 			3'd4: return {3{ca}};
 			3'd5: return c;
-			default: return 24'h0;
+			default: return {3{aiv}};       // (reserved 6, 7: input 0, FZ-35S settle2 TB, settle6a c: rule TM-P3)
 		endcase
 	endfunction
 	function automatic logic [7:0] asel(input logic [1:0] s, input logic [7:0] aiv, input logic [7:0] atv, input logic [7:0] ca);
@@ -1613,7 +2019,7 @@ module m2_te (
 			2'd0: return aiv;
 			2'd1: return atv;
 			2'd2: return ca;
-			default: return 8'h0;
+			default: return aiv;            // (reserved 3: input 0, rule TM-P3)
 		endcase
 	endfunction
 	assign tb_a = tsel(tm_tab[2:0], {ri, gi, bi}, ai, {rt, gt, bt}, at, tcst[23:0], tcst_a);
@@ -1640,6 +2046,7 @@ module m2_te (
 	logic [7:0]  ti_r, ti_g, ti_b, ti_a;
 	logic [7:0]  td_r, td_g, td_b, td_a;// a clock on
 	logic        ts2, ts3, ts4, ts5, ts6, ts7;
+	logic        tso2, tso3, tso4, dsbo5, dsbo6, dsbo7, dsbo8;
 
 	// ---- the destination ------------------------------------------------------------------------------------------------
 	logic [7:0]  sr, sg, sb, sa;        // the source pixel
@@ -1672,13 +2079,15 @@ module m2_te (
 		endcase
 		return rj ? v >> 3 : v;
 	endfunction
-	function automatic logic [7:0] sin(input logic [1:0] s, input logic [7:0] src, input logic [7:0] cst, input logic [7:0] ti, input logic [7:0] srca, input logic rj);
+	// (SrcInSel 3: the texture's alpha after the clamp, as TexInSel 3, the register text 6.10.2.6.7.5, not the source's alpha of the C
+	// model: FZ-35S, colb sin3=t, 4 cells, colb2 16)
+	function automatic logic [7:0] sin(input logic [1:0] s, input logic [7:0] src, input logic [7:0] cst, input logic [7:0] ti, input logic [7:0] tia, input logic rj);
 		logic [7:0] v;
 		case (s)
 			2'd0: v = src;
 			2'd1: v = cst;
 			2'd2: v = ~ti;
-			default: v = srca;
+			default: v = tia;
 		endcase
 		return rj ? v >> 3 : v;
 	endfunction
@@ -1702,7 +2111,8 @@ module m2_te (
 			case (db_ssb[1:0])
 				2'd0: dsb_n = ts4;
 				2'd1: dsb_n = db_ssb[2];
-				default: dsb_n = dsb_s;
+				2'd2: dsb_n = dsb_s;
+				default: dsb_n = 1'b0;      // (DSBSel 3, reserved: 0 on the FZ-35S, dsb)
 			endcase
 		else dsb_n = ts4;
 	// (the colour coefficients' constants go by the source pixel's destination bit, not the one to be written: BDA spec)
@@ -1750,6 +2160,22 @@ module m2_te (
 	wire  [7:0]  bl_ro = blen ? alu(b_tr, b_sr, db_alu[7:3], db_alu[2:0]) : b_tr;
 	wire  [7:0]  bl_go = blen ? alu(b_tg, b_sg, db_alu[7:3], db_alu[2:0]) : b_tg;
 	wire  [7:0]  bl_bo = blen ? alu(b_tb, b_sb, db_alu[7:3], db_alu[2:0]) : b_tb;
+	// Status ALUStat (CPUST): each channel's ALU result before the final divide and the clamp, < 0 (a subtract's borrow), = 0 (its 9 bits),
+	// > 0: {<, =, >}. FZ-35S privprobe 2b (A - B clamped: red < 0, green = 0, blue > 0 reads 0x1110), 2d, 2j; the other operations and
+	// FinalDivide are not measured: the same three answers taken from the same sum
+	function automatic logic [2:0] alst(input logic [7:0] x, input logic [7:0] z, input logic [4:0] cn);
+		logic [8:0] r9;
+		logic [3:0] bsel;
+		logic lt;
+		lt = 1'b0;
+		bsel = cn[3:0];
+		if (cn[4]) begin r9[8] = 1'b0; for (int i = 0; i < 8; i++) r9[i] = bsel[{x[i], z[i]}]; end
+		else if (!cn[3]) r9 = 9'(x) + 9'(z);
+		else if (cn[2]) begin r9 = 9'(z) - 9'(x); lt = z < x; end
+		else begin r9 = 9'(x) - 9'(z); lt = x < z; end
+		return {lt, r9 == 9'd0, !lt && r9 != 9'd0};
+	endfunction
+	logic [8:0]  al7;                  // (the pixel in T7's: red, green, blue, each <, =, >)
 
 	logic [3:0]  dx3, dx4, dx5, dx6;    // y, x
 	wire  [31:0] dith_m = dx6[3] ? db_dmb : db_dma;
@@ -1776,7 +2202,15 @@ module m2_te (
 	wire         rgbdis = db_discard[1] && tcz7;
 	wire         dis = ssbdis || adis || rgbdis;
 	wire         c_wr = t7_v && !dis && c_zp && db_super[0];
-	wire         old7 = c_wr && !db_dctl[0] && d_mask != 4'hf;
+	// (Status: FBClip, WinClip, ZClip from the walk; ALUStat and ZFuncStat from a pixel no other discard takes, T7 (ZFuncStat at the Z
+	// test's own stage when nothing can discard it later: st_zf1); AnyRend from a write)
+	wire         st_t7 = t7_v && !dis;
+	assign       st_ev = {v0_try && fbclipdis, v0_try && winclipdis, v0_try && st_zclip, st_t7 ? al7 : 9'd0,
+		(st_t7 ? fc_q[77:75] : 3'd0) | st_zf1, c_wr};
+	// At 16 bits a pixel DESTOUTMASK is the byte enables of the 32-bit word of two pixels (8, 4: the high, low byte of the pixel at
+	// the lower address; 2, 1 the other's: FZ-35S, dsb cells 122-127, dsb2 part a 520 / 520 cells; Z is written whatever the mask), applied
+	// in te_cache: the old pixel isn't read
+	wire         old7 = 1'b0;
 
 	assign z_wn = t7_v && !dis && c_zb && db_user[9];
 	assign z_wa = fc_q[27:0];
@@ -1786,8 +2220,8 @@ module m2_te (
 	assign c_ra = old7 ? fc_q[55:28] : fb_q[27:0];
 	assign c_rs32 = !old7 && db_sctl[0];
 	assign z_wd = w16_8;
-	assign c_wd = db_dctl[0] ? {dsb8, da8[7:1], ds8_r, ds8_g, ds8_b}
-		: {16'h0, d_mask[3] ? dsb8 : c_q[15], d_mask[2] ? ds8_r[7:3] : c_q[14:10], d_mask[1] ? ds8_g[7:3] : c_q[9:5], d_mask[0] ? ds8_b[7:3] : c_q[4:0]};
+	// (16 bits: bit 16 the other lane's DSB, for a four-pixel word, te_cache)
+	assign c_wd = db_dctl[0] ? {dsb8, da8[7:1], ds8_r, ds8_g, ds8_b} : {15'h0, dsbo8, dsb8, ds8_r[7:3], ds8_g[7:3], ds8_b[7:3]};
 	assign c_wbe = d_mask;
 	assign c_wwait = old8;
 
@@ -1817,8 +2251,13 @@ module m2_te (
 		// (apart, and neither past the address space's ends, where the core's sums would wrap)
 		ov_apart <= (shi <= dlo || slo >= dhi) && slo >= 34'sd0 && shi <= 34'sh100000000 && dhi <= 34'sh100000000 && yc > 14'sd0 && xc > 14'sd0;
 	end
-	assign       serial = (sren && !ov_apart && (db_sbase != db_dbase || db_soff[27:16] != 12'd0 || db_soff[11:0] != 12'd0 || db_sstride != db_dstride
-		|| db_sctl[0] != db_dctl[0])) || (sren && !db_dctl[0] && d_mask != 4'hf) || (blen && db_da[1:0] == 2'd3);
+	// A source read sees what earlier spans and triangles wrote, but not a pixel written earlier in the same span: its old value (FZ-35S,
+	// colb coh=sp, colb2: offsets -1, -2, 408 deciding pixels). So where source and destination can meet, the
+	// pipeline empties before each span, not before each pixel (serial_sp): inside the span the reads run ahead of the writes, at T2
+	// against T8. (Past six pixels back in the same span the core's read would see the write; the chip's is not measured there: parked)
+	assign       serial_sp = (sren && !ov_apart && (db_sbase != db_dbase || db_soff[27:16] != 12'd0 || db_soff[11:0] != 12'd0 || db_sstride != db_dstride
+		|| db_sctl[0] != db_dctl[0])) || (sren && !db_dctl[0] && d_mask != 4'hf);
+	assign       serial = blen && db_da[1:0] == 2'd3;
 
 	// valids
 	assign       p_any = v1_v || v2_v || v3_v || v4_v || v5_v || v6_v || v7_v || v8_v || vx_v || v9_v || a1_e || a2_e || a3_e || a4_e || a5_e || d0_e || d1_e || d2_e
@@ -1843,18 +2282,17 @@ module m2_te (
 `endif
 			a1_o <= 1'b0; a2_o <= 1'b0; a3_o <= 1'b0; a4_o <= 1'b0; a5_o <= 1'b0; d0_o <= 1'b0; d1_o <= 1'b0; d2_o <= 1'b0;
 			e1_o <= 1'b0; e2_o <= 1'b0; e3_o <= 1'b0;
+			a1_l0 <= 1'b0; a2_l0 <= 1'b0; a3_l0 <= 1'b0; a4_l0 <= 1'b0; a5_l0 <= 1'b0;
+			a1_l1 <= 1'b0; a2_l1 <= 1'b0; a3_l1 <= 1'b0; a4_l1 <= 1'b0; a5_l1 <= 1'b0;
+			a1_sb <= 1'b0; a2_sb <= 1'b0; a3_sb <= 1'b0; a4_sb <= 1'b0; a5_sb <= 1'b0; d0_sb <= 1'b0; d1_sb <= 1'b0; d2_sb <= 1'b0;
 			fw <= 5'd0; fa_r <= 5'd0; fb_r <= 5'd0; fc_r <= 5'd0;
 		end
 		else
 		begin
 			if (pu)
 			begin
-				v1_v <= v0_ok; v2_v <= v1_ok; v3_v <= v2_v; v4_v <= v3_v; v5_v <= v4_v; v6_v <= v5_v; v7_v <= v6_v; v8_v <= v7_v;
-`ifdef TE_MIPMAP
+				v1_v <= v0_ok || (v0_go && t_tex && (wk_lr ? px + 14'sd2 >= pxe : px - 14'sd2 <= pxe)) || v0_ph; v2_v <= v1_ok; v3_v <= v2_v; v4_v <= v3_v; v5_v <= v4_v; v6_v <= v5_v; v7_v <= v6_v; v8_v <= v7_v;
 				vx_v <= v8_v; v9_v <= vx_v;
-`else
-				v9_v <= v8_v;
-`endif
 				if (f_push) fw <= fw + 5'd1;
 			end
 			if (pe)
@@ -1863,13 +2301,19 @@ module m2_te (
 				a1_e <= v9_v && (!t_look || t_one || tk_last);
 				a1_o <= v9_v && t_look && t_one;
 `ifdef TE_QTRI
-				a1_l <= v9_v && (!t_look || (!t_one && (tk_last || ((t_qt || t_bb) && tk == 3'd1) || (t_bb && tk == 3'd3))));   // (as d2_e && !d2_o, with the earlier loads)
+				a1_l <= v9_v && (!t_look || (!t_one && (tk_last || (t_qt && tk == 3'd1))));   // (as d2_e && !d2_o, with the earlier loads)
 				a2_l <= a1_l; a3_l <= a2_l; a4_l <= a3_l; a5_l <= a4_l; d0_l <= a5_l; d1_l <= d0_l; d2_l <= d1_l;
 				if (v9_v && t_look && !t_one) tk <= tk_last ? 3'd0 : tk + 3'd1;
 `else
 				if (v9_v && t_look && !t_one) tk_i <= !tk_i;
 `endif
 				a2_o <= a1_o; a3_o <= a2_o; a4_o <= a3_o; a5_o <= a4_o; d0_o <= a5_o; d1_o <= d0_o; d2_o <= d1_o;
+				a1_l0 <= (t_lpt && !t_wp) || t_lb2 || t_ll0; a1_l1 <= (t_lpt && t_wp) || t_ll1 || t_lb2; a1_ln <= t_wp;
+				a2_l0 <= a1_l0; a3_l0 <= a2_l0; a4_l0 <= a3_l0; a5_l0 <= a4_l0;
+				a2_l1 <= a1_l1; a3_l1 <= a2_l1; a4_l1 <= a3_l1; a5_l1 <= a4_l1;
+				a1_sb <= t_sb; a2_sb <= a1_sb; a3_sb <= a2_sb; a4_sb <= a3_sb; a5_sb <= a4_sb; d0_sb <= a5_sb; d1_sb <= d0_sb; d2_sb <= d1_sb;
+				a2_ln <= a1_ln; a3_ln <= a2_ln; a4_ln <= a3_ln; a5_ln <= a4_ln;
+				a1_ph <= t_ph; a2_ph <= a1_ph; a3_ph <= a2_ph; a4_ph <= a3_ph; a5_ph <= a4_ph;
 				e1_o <= d2_o; e2_o <= e1_o; e3_o <= e2_o;
 				a2_v <= a1_v; a3_v <= a2_v; a4_v <= a3_v; a5_v <= a4_v; d0_v <= a5_v; d1_v <= d0_v; d2_v <= d1_v;
 				a2_e <= a1_e; a3_e <= a2_e; a4_e <= a3_e; a5_e <= a4_e; d0_e <= a5_e; d1_e <= d0_e; d2_e <= d1_e;
@@ -1895,7 +2339,7 @@ module m2_te (
 			tq_a <= tb_a; tq_b <= tb_b; tq_t <= tb_t; tq_aa <= ta_a; tq_ab <= ta_b;
 			i_d <= {ri, gi, bi, ai};
 			t_d <= {rt, gt, bt, at};
-			ts2 <= ts;
+			ts2 <= ts; tso2 <= tso;
 			// T2
 			case (tm_tab[10:9])
 				2'd0: begin ti_r <= i_d[31:24]; ti_g <= i_d[23:16]; ti_b <= i_d[15:8]; end
@@ -1909,11 +2353,11 @@ module m2_te (
 				2'd2: ti_a <= tbl_a;     // (its own multiplier, whichever the colours' function)
 				default: ti_a <= 8'h0;
 			endcase
-			ts3 <= ts2;
+			ts3 <= ts2; tso3 <= tso2;
 			dx3 <= fb_q[31:28];
 			// T3: the source
 			td_r <= ti_r; td_g <= ti_g; td_b <= ti_b; td_a <= ti_a;
-			ts4 <= ts3;
+			ts4 <= ts3; tso4 <= tso3;
 			dx4 <= dx3;
 			if (!sren) begin sr <= 8'h0; sg <= 8'h0; sb <= 8'h0; sa <= 8'h0; dsb_s <= 1'b0; end
 			else if (db_sctl[0])
@@ -1941,7 +2385,7 @@ module m2_te (
 					default: da5 <= 8'h0;   // (this pixel's red ALU, T6)
 				endcase
 			else da5 <= tp_an;
-			dsb5 <= dsb_n;
+			dsb5 <= dsb_n; dsbo5 <= tso4;
 			taz5 <= tp_an == 8'd0;
 			tcz5 <= td_r == 8'd0 && td_g == 8'd0 && td_b == 8'd0;
 			ts5 <= ts4;
@@ -1949,9 +2393,9 @@ module m2_te (
 			o_tr <= blen ? tin(db_tmul[7:6], td_r, db_constin[23:16], sr, tp_an, db_tmul[0]) : td_r;
 			o_tg <= blen ? tin(db_tmul[7:6], td_g, db_constin[15:8], sg, tp_an, db_tmul[0]) : td_g;
 			o_tb <= blen ? tin(db_tmul[7:6], td_b, db_constin[7:0], sb, tp_an, db_tmul[0]) : td_b;
-			o_sr <= sin(db_smul[7:6], sr, db_constin[23:16], td_r, sa, db_smul[0]);
-			o_sg <= sin(db_smul[7:6], sg, db_constin[15:8], td_g, sa, db_smul[0]);
-			o_sb <= sin(db_smul[7:6], sb, db_constin[7:0], td_b, sa, db_smul[0]);
+			o_sr <= sin(db_smul[7:6], sr, db_constin[23:16], td_r, tp_an, db_smul[0]);
+			o_sg <= sin(db_smul[7:6], sg, db_constin[15:8], td_g, tp_an, db_smul[0]);
+			o_sb <= sin(db_smul[7:6], sb, db_constin[7:0], td_b, tp_an, db_smul[0]);
 			o_cr <= blen ? coef(db_tmul[5:4], tp_an, sa, tcc[23:16], sr, db_tmul[1]) : 8'd255;
 			o_cg <= blen ? coef(db_tmul[5:4], tp_an, sa, tcc[15:8], sg, db_tmul[1]) : 8'd255;
 			o_cb <= blen ? coef(db_tmul[5:4], tp_an, sa, tcc[7:0], sb, db_tmul[1]) : 8'd255;
@@ -1965,17 +2409,18 @@ module m2_te (
 			b_sr <= pick(o_dr, o_sr, o_dr * o_sr);
 			b_sg <= pick(o_dg, o_sg, o_dg * o_sg);
 			b_sb <= pick(o_db, o_sb, o_db * o_sb);
-			da6 <= da5; dsb6 <= dsb5; ts6 <= ts5; dx6 <= dx5;
+			da6 <= da5; dsb6 <= dsb5; dsbo6 <= dsbo5; ts6 <= ts5; dx6 <= dx5;
 			taz6 <= taz5; tcz6 <= tcz5;
 			// T6: the ALU, the dither
 			ds_r <= dith_on ? dith(bl_ro, dith_v) : bl_ro;
 			ds_g <= dith_on ? dith(bl_go, dith_v) : bl_go;
 			ds_b <= dith_on ? dith(bl_bo, dith_v) : bl_bo;
-			da7 <= blen && db_da[1:0] == 2'd3 ? bl_ro : da6; dsb7 <= dsb6; ts7 <= ts6;
+			al7 <= blen ? {alst(b_tr, b_sr, db_alu[7:3]), alst(b_tg, b_sg, db_alu[7:3]), alst(b_tb, b_sb, db_alu[7:3])} : 9'd0;
+			da7 <= blen && db_da[1:0] == 2'd3 ? bl_ro : da6; dsb7 <= dsb6; dsbo7 <= dsbo6; ts7 <= ts6;
 			taz7 <= taz6; tcz7 <= tcz6;
 			// T7: on to the writes
 			ds8_r <= ds_r; ds8_g <= ds_g; ds8_b <= ds_b;
-			da8 <= da7; dsb8 <= dsb7;
+			da8 <= da7; dsb8 <= dsb7; dsbo8 <= dsbo7;
 			w16_8 <= fc_q[71:56];
 			old8 <= old7;
 		end
@@ -1984,6 +2429,8 @@ module m2_te (
 	logic [7:0]  rcnt;
 	logic [15:0] roffs;
 	logic [31:0] end_set, ist_set;
+	logic        df_cp;                 // (ist_set carries a DfInstrIntVect: it replaces bits 7:0)
+	localparam bit GCARC = 1'b1;        // (GC-UI, GC-INT: every build)
 	logic        run_stop, start_p;
 	// Low-latency lists (Mercury's, IMSA's): the TE is started on a list still being written and IWP moves on as it is. The TE takes
 	// the list word by word and waits wherever IRP has caught up with IWP, also inside an instruction (IRP then reads as IWP; a triangle
@@ -2065,7 +2512,8 @@ module m2_te (
 	wire  [31:0] iwp_new = md(gc_iwp, r_d, r_mode);
 	logic [13:0] mm_dst;
 	logic        mm_pip;
-	wire  [31:0] dc_new = md(gc_dcntl, ls_d, ls_a[12:11]);
+	// (TEDCntl keeps no bits: a write's set / clear acts on 0, FZ-35S settle6d td / tda, settle7 td7: rule GC-TEDCLR)
+	wire  [31:0] dc_new = md(32'h0, ls_d, ls_a[12:11]);
 	wire         regs_end = rcnt == 8'hff;  // (once it's been counted down past the last)
 
 	always_ff @(posedge clk)
@@ -2079,6 +2527,7 @@ module m2_te (
 		c_fdone <= !c_flush && (c_fdone || cc_flushed);
 		z_fdone <= !c_flush && (z_fdone || zc_flushed);
 		ist_set <= 32'h0;
+		df_cp <= 1'b0;
 		rf_we <= 1'b0;
 		// the fixed-point value of the last clock's float
 		fx_to <= 2'd3;
@@ -2098,7 +2547,22 @@ module m2_te (
 			es_cntl <= 3'd0; vcnt <= 2'd0; tsort <= 3'd0; run_stop <= 1'b0; start_p <= 1'b0; end_set <= 32'h0;
 			l_end <= 1'b0; l_mid <= 1'b0;
 			mm_unc <= 1'b0; ux_seek <= 1'b0; ux_end <= 1'b0;
+			hg_stop <= 1'b0; hg_pv <= 1'b0; hg_fl <= 1'b0; hg_fs <= 1'b0;
 			db_super <= 32'h0; db_user <= 32'h0; db_discard <= 32'h0; tm_cntl <= 32'h0; tm_addr <= 32'h0;
+			// (every TM and DB register reads 0 after a cold boot: FZ-35S privprobe s3.5, rule SU-POWER. The spec names only a few
+			// as cleared at reset; a model that clears them all matches. The colour slope registers' power-on set is not known
+			// (holes10 s4: not 0, not decodable from the probe): they keep no reset)
+			tm_ldcntl <= 32'h0; tm_pip <= 32'h0; tm_tab <= 32'h0; tm_lod0 <= 32'h0; tm_lod1 <= 32'h0; tm_lod2 <= 32'h0; tm_lod3 <= 32'h0;
+			tm_src <= 32'h0; tm_count <= 32'h0; tm_uvmax <= 32'h0; tm_uvmask <= 32'h0; tm_st01 <= 32'h0; tm_st23 <= 32'h0; tm_exp <= 32'h0;
+			tm_c0 <= 32'h0; tm_c1 <= 32'h0; tm_c2 <= 32'h0; tm_c3 <= 32'h0;
+			db_fbclip <= 32'h0; db_xwin <= 32'h0; db_ywin <= 32'h0; db_dctl <= 32'h0; db_dbase <= 32'h0; db_dstride <= 32'h0;
+			db_sctl <= 32'h0; db_sbase <= 32'h0; db_sstride <= 32'h0; db_soff <= 32'h0; db_zctl <= 32'h0; db_zbase <= 32'h0;
+			db_zoff <= 32'h0; db_zclip <= 32'h0; db_ssb <= 32'h0; db_constin <= 32'h0; db_tmul <= 32'h0; db_tc0 <= 32'h0;
+			db_tc1 <= 32'h0; db_smul <= 32'h0; db_sc0 <= 32'h0; db_sc1 <= 32'h0; db_alu <= 32'h0; db_sa <= 32'h0; db_da <= 32'h0;
+			db_dac <= 32'h0; db_dma <= 32'h0; db_dmb <= 32'h0;
+			db_stat <= 16'h0;
+			col_flat <= 1'b0;
+			lc_on <= 1'b0;
 		end
 		else
 		begin
@@ -2120,6 +2584,9 @@ module m2_te (
 						end_set <= 32'h0;
 						lb_inv <= 1'b1;
 						run_stop <= 1'b0;
+						// (TEDCntl reads 0 after every list, TEICntl after a list that stops: FZ-35S privprobe s2 / s9, rule CPU-AFTER)
+						gc_dcntl <= 32'h0;
+						if (!start_p && !l_mid && !l_end) gc_icntl <= 6'h0;
 						st <= start_p ? I_FETCH : l_mid ? I_WAIT : I_STOP;
 						start_p <= 1'b0;
 					end
@@ -2145,24 +2612,29 @@ module m2_te (
 							st <= I_FLUSH;
 						end
 					end
-					else if (f_ok && f_w[31:28] == 4'h2 && f_w[27:24] == 4'h0)
+					else if (f_ok && (f_w[31:28] == 4'h2 || f_w[31:28] == 4'h4) && f_w[27:24] == 4'h0)
 					begin
 						gc_irp <= gc_irp + 32'd4;
 						vn <= f_w[15:0];
 						v_fl <= f_w[20:16];
+						v_pt <= f_w[31:28] == 4'h4;
 						st <= V_NEXT;
 					end
 					else if (f_ok && !w_on && !p_any)
 					begin
 						gc_irp <= gc_irp + 32'd4;
-						if (f_w[31:28] == 4'h1)
+						// (a Write Register with a non-zero version field is an illegal instruction: UiInstr, and the TE stops, as for
+						// an unknown ID (FZ-35S settle5 s9, settle6d il0 / il5 / ilf / v1w / v1v: rule GC-UI, fitted).
+						// Every build)
+						if (f_w[31:28] == 4'h1 && (!GCARC || f_w[27:24] == 4'h0))
 						begin
 							roffs <= f_w[15:0]; rcnt <= f_w[23:16];
 							st <= I_REGS;
 						end
 						else
 						begin
-							end_set <= end_set | 32'h00002000 | (32'(gc_icntl[0]) << 9);
+							// (a long-format vertex instruction, ID 3, raises SpInstr, not UiInstr: FZ-35S settle5 s8, rule GC-LONG)
+							end_set <= end_set | (f_w[31:28] == 4'h3 ? 32'h00001000 : 32'h00002000) | (32'(gc_icntl[0]) << 9);
 							c_flush <= 1'b1;
 							st <= I_FLUSH;
 						end
@@ -2196,36 +2668,53 @@ module m2_te (
 					st <= rcnt == 8'd0 ? I_AFTER : I_REGS;
 					if (ls_a[15:13] == 3'd0 && ls_a[10:2] == 9'd5)
 					begin
-						if (dc_new[5]) ;
-						else if (dc_new[4]) begin run_stop <= 1'b1; st <= I_AFTER; end
-						else if (dc_new[3]) ist_set <= 32'h00080000;
-						else if (dc_new[2]) gc_irp <= gc_irp + gc_ddata;
-						else if (dc_new[1]) gc_irp <= gc_ddata;
-						else if (dc_new[0]) st <= T_LOAD;
+						// (each bit acts; PSE is ignored with SYNC, JR or JA; JR then JA, so JA's target wins; TLD with SYNC starts the
+						// load: FZ-35S settle5 s4, settle6d td / tda, settle7 td7 / tdjj7, holes4 / holes6: rules GC-TEDMULTI, GC-JRJA,
+						// GC-TLDSYNC. JR's offset without its low 2 bits: settle5 s10, rule GC-LOW2)
+						if (dc_new[4] && !dc_new[5] && !dc_new[2] && !dc_new[1]) begin run_stop <= 1'b1; st <= I_AFTER; end
+						// (INT raises DfInstrInt, bit 23 / value 0x100, which goes to the BDA directly, not through IntEn, with TEDCntlData's
+						// low 8 bits copied into DfInstrIntVect (Bulldog ASIC Specification (1995) 6.3.6.1 table 6.3.12; FZ-35S settle6d tdi / tdjj: rule GC-INT,
+						// fitted). Every build)
+						if (dc_new[3])
+						begin
+							if (GCARC) begin ist_set <= {24'h000001, gc_ddata[7:0]}; df_cp <= 1'b1; end
+							else ist_set <= 32'h00080000;
+						end
+						if (dc_new[1]) gc_irp <= gc_ddata;
+						else if (dc_new[2]) gc_irp <= gc_irp + {gc_ddata[31:2], 2'b00};
+						if (dc_new[0]) st <= T_LOAD;
 					end
 				end
 				T_LOAD:
 				if (!lb_rd && !lb_wait)
 				begin
 					st <= regs_end ? I_AFTER : I_REGS;
-					mm_src <= tm_src; mm_dst <= tm_lod0[13:0]; mm_n <= tm_count[27:0];
-					ms_a <= tm_src[31:5]; ms_left <= ml_ld; ms_more <= !ml_ld[28] && ml_ld != 29'd0; ms_skip <= tm_src[4:3];
+					lc_on <= 1'b0;
+					mm_src <= tm_src; mm_dst <= tm_lod0[13:0]; mm_n <= mm_nw;
+					mm_one <= tm_src[1:0] != 2'd0 && mm_kn <= 25'd4 && (!mm_z || LDLINE);
+					if (LDLINE && mm_z && tm_src[4:0] == 5'd0) begin ms_left <= 29'd32; ms_more <= 1'b1; end
+					else begin ms_left <= ml_ld; ms_more <= !ml_ld[28] && ml_ld != 29'd0; end
+					ms_a <= tm_src[31:5]; ms_skip <= tm_src[4:3];
 					ms_req <= 5'd0; ms_wp <= 5'd0; ms_wpd <= 5'd0; ms_rp <= 5'd0;
 					ms_arm <= tm_src[1:0] != 2'd0;
 					mm_cmp <= 1'b0;
 					mm_unc <= 1'b0;
-					if (TXUNC && tm_ldcntl[9:8] == 2'd0 && !tm_ldcntl[10] && tm_count[27:0] != 28'd0 && tm_uvmax[31:16] != 16'd0)
+					// (an uncompressed load of 0 rows never ends and writes nothing: the OS driver's timeout resets the TE. FZ-35S
+					// settle3 z0u, settle6b onehang: rule LD-Z1: the chip's behavior, hang included)
+					if (TXUNC && tm_ldcntl[9:8] == 2'd0 && !tm_ldcntl[10] && tm_cnt == 24'd0) st <= T_LOAD;
+					else if (TXUNC && tm_ldcntl[9:8] == 2'd0 && !tm_ldcntl[10] && tm_uvmax[31:16] != 16'd0)
 					begin
 						// uncompressed: from the word that holds the first source bit (tm_src's line and beats as any load's), asked for until
 						// the rows are done
 						mm_unc <= 1'b1;
 						mm_pip <= 1'b0;
+						mm_one <= 1'b0;
 						mm_n <= 28'd1;
 						mm_src <= {tm_src[31:2], 2'b00};
 						ms_arm <= 1'b0;
 						ms_left <= 29'h00ffffff; ms_more <= 1'b1;
-						ux_sb <= {tm_src, tm_ldcntl[2:0]} + 35'(tm_uvmax[15:0]);
-						ux_rows <= tm_count[27:0] - 28'd1;
+						ux_sb <= {tm_src, tm_ldcntl[2:0]} + 35'(ux_adv);
+						ux_rows <= 28'(tm_cnt) - 28'd1;
 						ux_rem <= tm_uvmax[31:16];
 						ux_drop <= {tm_src[1:0], tm_ldcntl[2:0]};
 						ux_dp <= 1'b1; ux_seek <= 1'b0; ux_end <= 1'b0;
@@ -2237,16 +2726,24 @@ module m2_te (
 						// compressed: as many source bytes as it takes (asked for until the texels are done), from bit 0 of the first
 						mm_cmp <= 1'b1;
 						mm_pip <= 1'b0;
+						mm_one <= 1'b0;
 						mm_n <= 28'd1;
 						ms_left <= 29'h00ffffff; ms_more <= 1'b1;
 						cx_acc <= 64'd0; cx_n <= 7'd0; cx_out <= 64'd0; cx_on <= 7'd0; cx_grp <= 1'b0; cx_pe <= 1'b0; cx_e <= 1'b0;
-						cx_left <= 30'(signed'({2'b00, tm_count[27:0]}));
+						cx_left <= tm_cnt;
 						st <= T_MM;
 					end
 					else if (tm_ldcntl[9:8] == 2'd1)
 					begin
 						mm_pip <= !tm_cntl[2];
 						if (tm_cntl[3:2] != 2'd0) st <= T_MM;
+						// (with the Compressed bit, a count of 32 or more from a word-aligned source, N 33 or less, not n = N: rule LD-LCN)
+						if (LDLCN && tm_ldcntl[10] && tm_cntl[3:2] != 2'd0 && tm_cnt >= 24'd32 && tm_src[1:0] == 2'd0 && lcn_n <= 7'd33
+							&& tm_cnt != 24'(lcn_n))
+						begin
+							// (the length is made as the lines are asked for: lc_ev in T_MM)
+							lc_on <= 1'b1; lc_f <= 1'b0; mm_n <= 28'd0;
+						end
 					end
 					else if (tm_ldcntl[9:8] == 2'd2)
 					begin
@@ -2264,12 +2761,20 @@ module m2_te (
 						ms_a <= ms_a + 27'd1;
 						ms_left <= ml_dn; ms_more <= !ml_dn[28] && ml_dn != 29'd0;
 						ms_req <= ms_req + 5'd4;
+						if (lc_ev)
+						begin
+							// (rule LD-LCN: the line asked for when the count less 32 is N or less is the last)
+							mm_n <= mm_nx;
+							lc_f <= 1'b1;
+							if (lc_f && ml_dn[28]) begin ms_left <= 29'd0; ms_more <= 1'b0; end
+							else ms_more <= 1'b1;
+						end
 					end
 					if (mm_n == 28'd0 && !ms_more && ms_req == ms_wp) st <= regs_end ? I_AFTER : I_REGS;
 					else if (ms_take)
 					begin
 						if (ms_skip != 2'd0) ms_skip <= ms_skip - 2'd1;
-						else if (ms_arm)
+						else if (ms_arm && !mm_one)
 						begin
 							ms_arm <= 1'b0;
 							ms_prev <= ms_raw;
@@ -2282,6 +2787,7 @@ module m2_te (
 						end
 						else
 						begin
+							ms_arm <= 1'b0;
 							ms_prev <= ms_raw;
 							ld_d <= mm_pip ? {ms_w[7:0], ms_w[15:8], ms_w[23:16], ms_w[31:24]} : ms_w;
 							ld_d2 <= ms_q[63:32];
@@ -2292,13 +2798,13 @@ module m2_te (
 							ld_pip <= mm_pip;
 							mm_src <= mm_src + (ms_two ? 32'd8 : 32'd4);
 							mm_dst <= mm_dst + (ms_two ? 14'd8 : 14'd4);
-							mm_n <= ms_two ? mm_n - 28'd8 : mm_n < 28'd4 ? 28'd0 : mm_n - 28'd4;
+							mm_n <= mm_nx;
 						end
 					end
 					if ((mm_cmp || mm_unc) && mm_n != 28'd0)
 					begin : cx
 						logic [63:0] acc, oacc;
-						logic [6:0]  n, on, k;
+						logic [6:0]  n, on, k, kv;
 						logic [1:0]  fk;
 						logic [31:0] x, w, colour, alpha, ssb, val;
 						logic [7:0]  cntl;
@@ -2324,11 +2830,14 @@ module m2_te (
 						else if (cx_fs == 2'd0 && cx_ssb) begin k = 7'd1; fk = 2'd0; end
 						else if (cx_fs != 2'd2 && cx_ab != 4'd0) begin k = 7'(cx_ab); fk = 2'd1; end
 						else begin k = 7'(cx_cbits); fk = 2'd2; end
-						x = k == 7'd0 ? 32'd0 : 32'(acc >> (n - k)) & 32'((33'd1 << k) - 33'd1);
+						// (the bits the extractor hands on: the field's k, or for a literal colour going where only V is kept, its first cb,
+						// the R field, while all k are taken: rules LD-10, LD-13)
+						kv = (cx_grp && !run_last && !cx_tr && !mm_unc && fk == 2'd2 && cx_lit && cx_vd) ? 7'(cx_cb) : k;
+						x = kv == 7'd0 ? 32'd0 : 32'(acc >> (n - kv)) & 32'((33'd1 << kv) - 33'd1);
 						// (a string of texels with only a colour each: two a clock when the bits are here, the second from the bits after the first's)
 						two = cx_grp && cx_str && !cx_tr && cx_fs == 2'd0 && cx_ab == 4'd0 && !cx_ssb && cx_cbits != 6'd0 && cx_cbits <= 6'd16
 							&& cx_dbits <= 6'd16 && cx_cnt >= 7'd2 && n >= (k << 1);
-						xb2 = 32'(acc >> (n - (k << 1))) & 32'((33'd1 << k) - 33'd1);
+						xb2 = 32'(acc >> (n - k - kv)) & 32'((33'd1 << kv) - 33'd1);
 						if (mm_unc)
 						begin
 							// an uncompressed load's bits to the packer, as many a clock as the row has left, up to 32, when they're all in
@@ -2359,7 +2868,7 @@ module m2_te (
 						end
 						else if (!cx_grp)
 						begin
-							if (cx_left <= 30'sd0) last = 1'b1;
+							if (cx_left == 24'd0) last = 1'b1;
 							else if (n >= 7'd8) ctl = 1'b1;
 						end
 						else
@@ -2370,7 +2879,7 @@ module m2_te (
 								// (the load's count is only looked at between groups, as before)
 								r2 = run_two;
 								emit = 1'b1;
-								if (run_last && cx_left - (r2 ? 30'sd2 : 30'sd1) > 30'sd0 && n >= 7'd8) ctl = 1'b1;
+								if (run_last && cx_left != (r2 ? 24'd2 : 24'd1) && n >= 7'd8) ctl = 1'b1;
 							end
 							else if (n >= k)
 							begin
@@ -2379,15 +2888,17 @@ module m2_te (
 								else if (fk == 2'd1) begin cx_talpha <= x[14:0]; cx_fs <= 2'd2; end
 								else
 								begin
-									colour = cx_lit ? 32'(cx_cnst[23:0]) : 32'(cx_cnst[7:0]);
+									colour = cx_map(x, 8'(x), !cx_tr && cx_cbits != 6'd0);
 									alpha = 32'(cx_cnst[30:24]);
 									ssb = 32'(cx_cnst[31]);
 									if (!cx_tr)
 									begin
-										if (cx_cbits != 6'd0) colour = cx_lit ? x : x + 32'(cx_cnst[7:0]);
-										if (cx_ab != 4'd0) alpha = 32'(cx_talpha);
+										if (cx_ab != 4'd0) alpha = cx_ab == 4'd4 ? 32'({cx_talpha[3:0], cx_talpha[3:1]}) : 32'(cx_talpha);
 										if (cx_ssb) ssb = 32'(cx_tssb);
 									end
+									// (alpha as 7 bits: a 4-bit source's (a << 3) | (a >> 1), BDA 6.8.8.1.4; into a 4-bit field its top 4 bits, a
+									// constant's too: FZ-35S, fmtc2, fmtc3 ca47=rep, ca74=top, cconst=top)
+									if (cx_dab == 4'd4) alpha = alpha >> 3;
 									val = (colour & 32'((33'd1 << cx_dcb) - 33'd1)) | ((alpha & 32'((33'd1 << cx_dab) - 33'd1)) << cx_dcb)
 										| ((ssb & 32'(cx_dsb)) << (cx_dcb + 6'(cx_dab)));
 									val2 = val;
@@ -2398,7 +2909,7 @@ module m2_te (
 									if (two)
 									begin
 										n = n - k;
-										colour2 = cx_lit ? xb2 : xb2 + 32'(cx_cnst[7:0]);
+										colour2 = cx_map(xb2, 8'(xb2), 1'b1);
 										val2 = (colour2 & 32'((33'd1 << cx_dcb) - 33'd1)) | ((alpha & 32'((33'd1 << cx_dab) - 33'd1)) << cx_dcb)
 											| ((ssb & 32'(cx_dsb)) << (cx_dcb + 6'(cx_dab)));
 										cx_val <= val2;
@@ -2408,7 +2919,8 @@ module m2_te (
 							end
 							if (emit)
 							begin
-								cx_left <= cx_left - (r2 ? 30'sd2 : 30'sd1);
+								if (cx_ph == 2'd3 || (r2 && cx_ph == 2'd2)) cx_g1 <= 1'b1;
+								cx_left <= cx_left - (r2 ? 24'd2 : 24'd1);
 								cx_cnt <= cx_cnt - (r2 ? 7'd2 : 7'd1);
 								if (cx_cnt == (r2 ? 7'd2 : 7'd1)) cx_grp <= 1'b0;
 							end
@@ -2428,6 +2940,11 @@ module m2_te (
 							cx_cbits <= ty[10] ? (ty[12] ? 6'(ty[3:0]) * 6'd3 : 6'(ty[3:0])) : 6'd0;
 							cx_ab <= ty[11] ? ty[7:4] : 4'd0;
 							cx_cnt <= ty[8] ? {1'b0, cntl[5:0]} + 7'd1 : {2'b00, cntl[4:0]} + 7'd1;
+							cx_n0 <= cntl[1:0] + 2'd1; cx_g1 <= 1'b0;
+							// (the control byte's lane: the load's first byte's, plus the bytes before it in the stream, 32 x words - n bits)
+							cx_cl <= tm_src[1:0] + 2'(5'(7'd0 - (n + 7'd8)) >> 3);
+							cx_tk <= !tm_exp[12] && tm_exp[3:0] <= 4'd4 && !ty[8] && !ty[12] && ty[10] && ty[3:0] == 4'd8;
+							if (LDLCN) lcn_x <= (ty[8] ? {1'b0, cntl[5:0]} + 7'd1 : {2'b00, cntl[4:0]} + 7'd1) ^ 7'd32;
 							cx_str <= !ty[8] && cntl[5];
 							cx_have <= 1'b0;
 							cx_grp <= 1'b1;
@@ -2436,7 +2953,9 @@ module m2_te (
 						// then put in after the cx_on bits at the top of cx_out. A word's the top 32 when there are 32 (and what's left at the
 						// end, padded with zeros, as MAME's; an uncompressed load's with the rest of ux_aw, as the chip's). An uncompressed load's
 						// pieces are cx_k1 bits (1 to 32) each
-						cx_e <= emit; cx_v1 <= val; cx_v2 <= val2; cx_r2 <= r2; cx_k1 <= 6'(k);
+						cx_e <= emit; cx_r2 <= r2; cx_k1 <= 6'(k);
+						cx_v1 <= cx_tv(val, cx_tick(cx_ph, cx_g1, cx_cnt));
+						cx_v2 <= cx_tv(val2, cx_tick(cx_ph + 2'd1, cx_g1 || cx_ph == 2'd3, cx_cnt - 7'd1));
 						cx_pe <= cx_e; cx_p2 <= cx_r2; cx_k2 <= cx_k1;
 						cx_pv <= (cx_v1 << (6'd32 - (mm_unc ? cx_k1 : cx_dbits))) | (cx_r2 ? cx_v2 << (7'd32 - (7'(cx_dbits) << 1)) : 32'h0);
 						if (cx_pe)
@@ -2472,7 +2991,7 @@ module m2_te (
 						ms_req <= 5'd0; ms_wp <= 5'd0; ms_wpd <= 5'd0; ms_rp <= 5'd0;
 						ms_left <= 29'h00ffffff; ms_more <= 1'b1;
 						ux_drop <= ux_sb[4:0]; ux_dp <= 1'b1; ux_seek <= 1'b0;
-						ux_sb <= ux_sb + 35'(tm_uvmax[15:0]);
+						ux_sb <= ux_sb + 35'(ux_adv);
 						cx_acc <= 64'd0; cx_n <= 7'd0;
 					end
 				end
@@ -2483,7 +3002,9 @@ module m2_te (
 						if (!w_on && !p_any)
 						begin
 							// (IWP resumes it unless an instruction paused it or STPL stops it: only those are a stop, with its interrupt)
-							end_set <= end_set | 32'h00000400 | (32'(gc_icntl[0] && (run_stop || gc_icntl[2])) << 9);
+							// (a list that stops at a PAUSE as its last instruction sets no ListEnd: FZ-35S privprobe s4 item 8, rule
+							// CPU-LISTEND, fitted)
+							end_set <= end_set | (run_stop ? 32'h0 : 32'h00000400) | (32'(gc_icntl[0] && (run_stop || gc_icntl[2])) << 9);
 							l_end <= !run_stop && !gc_icntl[2];
 							c_flush <= 1'b1;
 							st <= I_FLUSH;
@@ -2506,7 +3027,8 @@ module m2_te (
 					// where it goes (add_vertex)
 					vf_i <= 4'd0;
 					st <= V_FIELD;
-					if (f_new || vcnt != 2'd3)
+					if (v_pt) ;
+					else if (f_new || vcnt != 2'd3)
 					begin
 						vslot <= f_new ? 2'd0 : vcnt;
 						vcnt <= f_new ? 2'd1 : vcnt + 2'd1;
@@ -2535,8 +3057,13 @@ module m2_te (
 				begin
 					// a field a clock; it goes on through the multiplier by itself (below)
 					vf_v <= 1'b0;
+					vf_s <= 1'b0;
 					if (vf_i == 4'd9) st <= V_DONE;
-					else if (!v_have) begin fw_q <= 32'h0; vf_d <= vf_i; vf_v <= 1'b1; vf_i <= vf_i + 4'd1; end
+					// (a vertex without U/W, V/W leaves its slot's as they were: FZ-35S, dsb cells 81-84; without
+					// PRSP its W likewise, rule SU-WSLOT. Without SHAD each colour slot is multiplied by 255 on the multiplier and written
+					// back: the slot read a field ahead (vr_a), so vr_q holds it when the field goes in. FZ-35S holes6 u1, holes10 chains
+					// 78 / 78, fractional 14 / 14, mix strips 12 / 12: rule SU-M255)
+					else if (!v_have) begin fw_q <= 32'h0; vf_d <= vf_i; vf_v <= vf_i < 4'd6; vf_s <= 1'b1; vf_i <= vf_i + 4'd1; end
 					else if (l_wait)
 					begin
 						// the vertex's next word isn't before IWP yet: the triangles that are whole are drawn and go to memory, and the
@@ -2551,17 +3078,22 @@ module m2_te (
 					end
 					else if (f_ok)
 					begin
-						fw_q <= f_w;
+						// (the internal float drops IEEE exponent bit 6: {e7, e5:0}, so 2^70 is 2^6 and no input hangs the TE (Inf, NaN,
+						// huge values); a zero stays zero. BDA p215: the exponent's top bit dropped; FZ-35S settle1 group f: 14 colour
+						// cells and x = +-2^70: rule SU-F0)
+						fw_q <= f_w[30:23] == 8'd0 ? f_w : {f_w[31:30], !f_w[30], f_w[28:0]};
 						vf_d <= vf_i;
 						vf_v <= 1'b1;
 						vf_i <= vf_i + 4'd1;
 						gc_irp <= gc_irp + 32'd4;
 					end
+					vr_a <= {vslot, vf_i + 4'd1};
+					if (v_pt) vf_v <= 1'b0;
 				end
 				V_DONE:
 				begin
 					v_fl[3] <= 1'b0;
-					st <= vcnt == 2'd3 ? S_SORT : E_NEXT;
+					st <= vcnt == 2'd3 && !v_pt ? S_SORT : E_NEXT;
 				end
 
 				// ---- setup ----
@@ -2569,17 +3101,29 @@ module m2_te (
 				begin
 					logic [1:0] t1, t2, t3;
 					logic [7:0] wm;
+					logic [1:0] oa, ob, oc;
 					st <= S_AR;
 					ss <= 4'd0;
-					aria <= 30'sh0;
+					aria <= 35'sh0;
 					t1 = 2'd0; t2 = 2'd0; t3 = 2'd0;
-					case ({yi[0] < yi[1], yi[1] < yi[2], yi[2] < yi[0]})
-						3'd1: begin t1 = 2'd2; t2 = 2'd1; t3 = 2'd0; end
-						3'd2: begin t1 = 2'd1; t2 = 2'd0; t3 = 2'd2; end
-						3'd3: begin t1 = 2'd1; t2 = 2'd2; t3 = 2'd0; end
-						3'd4: begin t1 = 2'd0; t2 = 2'd2; t3 = 2'd1; end
-						3'd5: begin t1 = 2'd2; t2 = 2'd0; t3 = 2'd1; end
-						3'd6: begin t1 = 2'd0; t2 = 2'd1; t3 = 2'd2; end
+					// The sort reads the slots in time order, OLD, MED, NEW by tSort (Bulldog ASIC Specification (1995) 6.9.3.1 p194: the Time Sort state
+					// sets the order of the reads after it, table 6.9.9), so a tie in y goes by time order (FZ-35S holes10
+					// fan_32, holes6 fans, algs3 sfz / sft, algs4 tiez / tiet: rule SU-TSORT). tSort names each slot's age, slot 0 first
+					case (tsort)
+						3'd2: begin oa = 2'd2; ob = 2'd0; oc = 2'd1; end     // MNO
+						3'd3: begin oa = 2'd0; ob = 2'd2; oc = 2'd1; end     // ONM
+						3'd4: begin oa = 2'd1; ob = 2'd2; oc = 2'd0; end     // NOM
+						3'd5: begin oa = 2'd1; ob = 2'd0; oc = 2'd2; end     // MON
+						3'd6: begin oa = 2'd2; ob = 2'd1; oc = 2'd0; end     // NMO
+						default: begin oa = 2'd0; ob = 2'd1; oc = 2'd2; end  // OMN
+					endcase
+					case ({yi[oa] < yi[ob], yi[ob] < yi[oc], yi[oc] < yi[oa]})
+						3'd1: begin t1 = oc; t2 = ob; t3 = oa; end
+						3'd2: begin t1 = ob; t2 = oa; t3 = oc; end
+						3'd3: begin t1 = ob; t2 = oc; t3 = oa; end
+						3'd4: begin t1 = oa; t2 = oc; t3 = ob; end
+						3'd5: begin t1 = oc; t2 = oa; t3 = ob; end
+						3'd6: begin t1 = oa; t2 = ob; t3 = oc; end
 						default: st <= E_NEXT;
 					endcase
 					v_top <= t1; v_mid <= t2; v_bot <= t3;
@@ -2588,7 +3132,10 @@ module m2_te (
 					wm = wexp[0];
 					if (wexp[1] > wm) wm = wexp[1];
 					if (wexp[2] > wm) wm = wexp[2];
-					if (!f_prsp || wm >= 8'd124) wrange <= 2'd0;
+					// (ESCNTL PERSPECTIVEOFF: range 0, for Z too: Z stored as (0 << 14) | trunc14(W), no 0 / 3 / 6 / 9 shift; FZ-35S,
+					// colb zpo=r0: 27 cells, colb2 30. The set-up's one range for all of 1/w, u/w, v/w)
+					// (without PRSP from the kept W too: rule SU-WSLOT)
+					if (persp_off || wm >= 8'd124) wrange <= 2'd0;
 					else if (wm >= 8'd121) wrange <= 2'd1;
 					else if (wm >= 8'd118) wrange <= 2'd2;
 					else wrange <= 2'd3;
@@ -2600,18 +3147,21 @@ module m2_te (
 					case (ss)
 						4'd0: begin mx_a <= 18'(x1); mx_b <= 18'(y23); end
 						4'd1: begin mx_a <= 18'(x2); mx_b <= 18'(y31); end
-						4'd2: begin mx_a <= 18'(x3); mx_b <= 18'(y12); aria <= 30'(mx_r); end
-						4'd3, 4'd4: aria <= aria + 30'(mx_r);
+						4'd2: begin mx_a <= 18'(x3); mx_b <= 18'(y12); aria <= 35'(mx_r); end
+						4'd3, 4'd4: aria <= aria + 35'(mx_r);
 						4'd5:
 						begin
 							// (the magnitude a clock before the float: the negation was much of a long path)
-							ar_u <= aria < 0 ? 30'(-aria) : 30'(aria);
+							ar_u <= aria < 0 ? 34'(-aria) : 34'(aria);
 							ar_n <= aria < 0;
 							scan_lr <= aria > 0;
-							if (aria == 30'sh0) st <= E_NEXT;
+							if (aria == 35'sh0) st <= E_NEXT;
 						end
 						default:
 							// (the last triangle's 1/area, should it have had no jobs, finishes first: a net, it's long done)
+							// (the area test has passed: a flat colour's zero slopes the scan found before it, fz, go in now)
+							begin
+							for (int i = 0; i < 4; i++) if (fz[i]) begin sl_s[i] <= '0; dx_s[i] <= '0; end
 							if (fd_run || fd_pend) ss <= ss;
 							else
 							begin
@@ -2626,22 +3176,23 @@ module m2_te (
 								div_i <= 2'd0;
 								st <= S_DIV0;
 							end
+						end
 					endcase
 				end
 				S_DIV0:
 				begin
 					dv_n <= dv_nabs;
-					dv_d <= dv_dn < 0 ? 14'(-dv_dn) : 14'(dv_dn);
-					dv_q <= 14'd0; dv_r <= 15'd0;
+					dv_d <= dv_dn < 0 ? 16'(-dv_dn) : 16'(dv_dn);
+					dv_q <= 16'd0; dv_r <= 17'd0;
 					dv_i <= 4'd0;
-					for (int b = 1; b < 14; b++) if (dv_nabs[b]) dv_i <= 4'(b);
+					for (int b = 1; b < 16; b++) if (dv_nabs[b]) dv_i <= 4'(b);
 					st <= S_DIV1;
 				end
 				S_DIV1:
 				begin
-					logic [14:0] t;
-					t = {dv_r[13:0], dv_n[dv_i]};
-					if (t >= 15'(dv_d)) begin dv_r <= t - 15'(dv_d); dv_q[dv_i] <= 1'b1; end
+					logic [16:0] t;
+					t = {dv_r[15:0], dv_n[dv_i]};
+					if (t >= 17'(dv_d)) begin dv_r <= t - 17'(dv_d); dv_q[dv_i] <= 1'b1; end
 					else dv_r <= t;
 					dv_i <= dv_i - 4'd1;
 					if (dv_i == 4'd0) st <= S_DIV2;
@@ -2649,10 +3200,10 @@ module m2_te (
 				S_DIV2:
 				begin
 					// (the divide is by |y|, so the sign's the numerator's)
-					logic signed [13:0] res;
-					if (dv_dn == 0) res = 14'sd0;
-					else if (dv_nm < 0) res = (dv_flr && dv_r != 15'd0) ? -$signed(dv_q) - 14'sd1 : -$signed(dv_q);
-					else res = (!dv_flr && dv_r != 15'd0) ? $signed(dv_q) + 14'sd1 : $signed(dv_q);
+					logic signed [16:0] res;
+					if (dv_dn == 0) res = 17'sd0;
+					else if (dv_nm < 0) res = (dv_flr && dv_r != 17'd0) ? -$signed({1'b0, dv_q}) - 17'sd1 : -$signed({1'b0, dv_q});
+					else res = (!dv_flr && dv_r != 17'd0) ? $signed({1'b0, dv_q}) + 17'sd1 : $signed({1'b0, dv_q});
 					case (div_i)
 						2'd0: xstep0 <= res;
 						2'd1: xstep1 <= res;
@@ -2669,12 +3220,13 @@ module m2_te (
 					case (ss)
 						4'd0: begin mx_a <= 18'(xstep0); mx_b <= 18'(y12); fc_c <= xstepl; end
 						4'd1: begin mx_a <= 18'(xstep1); mx_b <= 18'(y23); rf_we <= 1'b1; rf_wa <= rf_ad(3'd0, 5'd22); rf_wd <= fc_f; end
-						4'd2: begin mx_a <= 18'(xstepl); mx_b <= 18'(y31); xys0 <= x12 - 14'(mx_r); end
-						4'd3: xys1 <= x23 - 14'(mx_r);
+						// (in 18 bits: |x12 - xstep0 y12| < |y12|, so the low bits of the product are enough)
+						4'd2: begin mx_a <= 18'(xstepl); mx_b <= 18'(y31); xys0 <= sm11(18'(x12) - 18'(mx_r)); end
+						4'd3: xys1 <= sm11(18'(x23) - 18'(mx_r));
 						default:
 						begin
-							xysl <= x31 - 14'(mx_r);
-							dy0 <= -y12; dy1 <= -y23; dyl <= -y31;
+							xysl <= sm11(18'(x31) - 18'(mx_r));
+							dy0 <= sm11(18'(-y12)); dy1 <= sm11(18'(-y23)); dyl <= sm11(18'(-y31));
 							st <= S_ATTR;
 						end
 					endcase
@@ -2720,30 +3272,46 @@ module m2_te (
 				E_START:
 				if (!p_any && !w_on)
 				begin
-					for (int i = 0; i < 7; i++) begin e_v[i] <= e_s[i]; ddx[i] <= dx_s[i]; slope[i] <= sl_s[i]; end
+					for (int i = 0; i < 7; i++) begin e_v[i] <= nare(i, e_s[i]); ddx[i] <= nare(i, dx_s[i]); slope[i] <= nare(i, sl_s[i]); end
+					for (int i = 0; i < 4; i++) dxs_n[i] <= dx_s[i][20] && dx_s[i][18:0] != 19'd0;
+					for (int i = 4; i < 7; i++) dxs_n[i] <= dx_s[i] < 0 && dx_s[i][22:0] != 23'd0;
 					e_v[A_UW] <= wst(e_s[A_UW]); e_v[A_VW] <= wst(e_s[A_VW]);
-					wk_x2 <= x2; wk_y2 <= y2; wk_y3 <= y3;
-					wk_xst1 <= xstep1; wk_xstl <= xstepl; wk_xys1 <= xys1; wk_xysl <= xysl; wk_dy1 <= dy1; wk_dyl <= dyl;
+					// (the set-up's 1/w start field has no integer bit: W1 & 0x7FFFFF, rule SU-W1START, with EW-WS:
+					// qtrihw v8 part A, algs3 v8z / v8t / rise)
+					e_v[A_W] <= val_t'({4'b0000, e_s[A_W][22:0]});
+					// The walker's row counter is 11 bits: it starts at |y1| mod 2048, steps +1 (DUScan -1) modulo 2048, and the flat-top
+					// test, the side switch and the end compare it for equality with |y2|, |y3| mod 2048; its x starts are |x1|, |x2|, the
+					// sign dropped, its x accumulators wider (only the span ends are cut: ls_*). Bulldog ASIC Specification (1995) 6.6.5.3 p90, table 6.6.3: Y 11.0,
+					// 6.2.4 p16; FZ-35S holes neg1 / neg2 / neg4, holes9, holes18 fy, holes dus1-dus6, algs dus1-4: rules EW-W3, EW-W4, EW-W7
+					wk_x2 <= mag14(x2); wk_y2 <= mag11(y2); wk_y3 <= mag11(y3);
+					wk_xst1 <= 14'(xstep1); wk_xstl <= 14'(xstepl); wk_xys1 <= xys1; wk_xysl <= xysl; wk_dy1 <= dy1; wk_dyl <= dyl;
 					wk_lr <= scan_lr; wk_wr <= wrange; wk_flat <= tri_flat; wk_still <= tri_still;
+					if (f_shad) col_flat <= tri_flat;
 					w_on <= 1'b1;
-					y <= y1;
+					y <= $signed({3'b000, mag11(y1)});
 					cf_short <= 14'sd0; cf_long <= 14'sd0;
-					omit_right <= 1'b1;
-`ifdef TE_MIPMAP
+					// DSPOff draws the top point and omits no right end (Bulldog ASIC Specification (1995) 6.6.4.2 p87, 6.6.5.7 p96, Fig 6.6.10 XYTOPL; FZ-35S holes
+					// dsp, holes18 fe / fe2: rule EW-W6); without it a pointed top's apex row (y1, xs = xe) is not sent: CFNORM -> XYNORM
+					// steps first (Fig 6.6.10; holes12, holes15: rule EW-W5); a flat top sends row y1 with OmitRight
+					omit_right <= !dsp_off;
+					wk_skip <= !dsp_off && mag11(y1) != mag11(y2);
+					wk_side <= mag11(y1) == mag11(y2);
+					// (XYNORM's exit compare sees the counter before its own step: a triangle whose 11-bit top row is its bottom row
+					// ends after its first line, Fig 6.6.10 p95; FZ-35S holes18 fb2, holes23 104 cells: rule EW-W3B)
+					nx_y3 <= mag11(y1) == mag11(y3);
 					vl_cv <= 1'b0; vl_any <= 1'b0; vl_tri <= 1'b1;
-`endif
-					xs <= x1;
-					if (y1 == y2)
+					xs <= mag14(x1);
+					if (mag11(y1) == mag11(y2))
 					begin
-						xystep <= xys1; xstep <= xstep1; dy <= dy1;
-						xe <= x2;
+						xystep <= xys1; xstep <= 14'(xstep1); dy <= dy1;
+						xe <= mag14(x2);
 					end
 					else
 					begin
-						xystep <= xys0; xstep <= xstep0; dy <= dy0;
-						xe <= x1;
+						xystep <= xys0; xstep <= 14'(xstep0); dy <= dy0;
+						xe <= mag14(x1);
 					end
-					y_n <= y1;
+					y_n <= $signed({3'b000, mag11(y1)});
 					nx_last <= 1'b0;
 					px <= 14'sd0; pxe <= 14'sd0;
 					wss <= 4'd0;
@@ -2765,7 +3333,9 @@ module m2_te (
 			begin
 				if (st == S_SORT)
 				begin
-					at_i <= 3'd0; at_mask <= 7'd0; tri_flat <= 1'b1; tri_still <= 1'b1;
+					// (without SHAD the colour is flat only if the kept slopes are: col_flat)
+					at_i <= 3'd0; at_mask <= 7'd0; tri_flat <= f_shad || col_flat; tri_still <= f_shad || col_flat;
+					fz <= 4'd0;
 					sc <= SC_ATTR;
 				end
 				else if (st == E_NEXT) sc <= SC_IDLE;   // (or none: culled)
@@ -2797,9 +3367,14 @@ module m2_te (
 					SC_Q4: begin q3f <= vr_q; sc <= SC_OP; end
 					SC_OP:
 						// (a colour the same at all three corners: whole numbers up to 255, so nothing rounds, and the slopes come to nothing)
-						if (q1f == q2f && q1f == q3f)
+						// A triangle without SHAD computes no colour slopes: the walker's d/dx and row-step registers keep what the last
+						// non-degenerate shaded set-up left (FZ-35S holes4 U1(c), holes6 s2.1, holes10 s3 item 3: rule SU-STALE); its start
+						// is the top vertex's slot as an integer mod 256, as a shaded one's (rule SU-M255). A shaded flat colour's zero
+						// slopes are written once the area test has passed (fz, S_AR), so a zero-area triangle leaves the registers as they are
+						if (!f_shad || (q1f == q2f && q1f == q3f))
 						begin
-							sl_s[at_i] <= '0; dx_s[at_i] <= '0;
+							if (f_shad && st == S_AR && ss <= 4'd5) fz[at_i[1:0]] <= 1'b1;
+							else if (f_shad) begin sl_s[at_i] <= '0; dx_s[at_i] <= '0; end
 							fx_f <= q1f; fx_sh <= 11'(q1f[30:23]) - 11'sd127 - 11'(af_bits(at_i)); fx_at <= at_i; fx_to <= 2'd2;
 							sc <= SC_FX1;
 						end
@@ -2844,12 +3419,27 @@ module m2_te (
 				end
 			end
 
+			// (after RSET ended a stopped walk: once the pixels are out the caches go back to memory, as the blocks the chip closed
+			// before the stop are; busy till they have, whatever the list control does meanwhile: rule DB-HANG)
+			if (DBHANG && hg_fl)
+			begin
+				if (!hg_fs && !p_any) begin c_flush <= 1'b1; hg_fs <= 1'b1; end
+				else if (hg_fs && !c_flush && c_fdone && z_fdone) begin hg_fl <= 1'b0; hg_fs <= 1'b0; end
+			end
 			// ---- a pixel ----
 			if (w_on)
 			begin
+				// (rule DB-HANG's registers: the span's kept pixels, the interlock's stop)
+				if (DBHANG)
+				begin
+					if (v0_go) hg_pv <= v0_ok || (hg_pv && !wk_first);
+					if (v0_ok) hg_pd <= d_addr[24:1];
+					if (hg_hit) hg_stop <= 1'b1;
+				end
 				if (px == pxe)
 				begin
-					if (nx == NX_DONE)
+					if (v0_ph) ph_done <= 1'b1;
+					else if (nx == NX_DONE && !ph_need)
 					begin
 						if (nx_last) w_on <= 1'b0;
 						else
@@ -2859,28 +3449,25 @@ module m2_te (
 							row_d <= row_dn; row_z <= row_zn; row_s <= row_sn;
 							k_prev <= 1'b0;
 							wk_first <= 1'b1;
-`ifdef TE_MIPMAP
 							// (a line that drew pixels latched at its X; this one compares there)
 							if (vl_any) begin vl_cx <= vl_xc; vl_cv <= 1'b1; end
-							// c = (XL + XR) >> 1 with XR one past the line's last pixel: over the pixels it draws, (lo + hi + 1) >> 1, which is
-							// (xs + xe + 1) >> 1 when the right end is drawn, (xs + xe) >> 1 when it's left out, either way round (FZ-35S,
-							// serialhw RESULTS_02 section 3: pixels 12-15 give c 14; the M2 emulator's walk_edges).
-							// TE_ROWSTEP_OLD: both ends inclusive, as before
-`ifdef TE_ROWSTEP_OLD
+							// c = (xs + xe) >> 1 of the edge walker's raw ends, whichever end is drawn (FZ-35S texa R5, texa2: 67 cells, serialhw
+							// xr 9,216 / 9,216; qtrihw v5 clause 5); it is always one of the line's pixels when it has any
 							vl_xc <= 14'(($signed({xs[13], xs}) + $signed({xe[13], xe})) >>> 1);
-`else
-							vl_xc <= 14'(($signed({xs[13], xs}) + $signed({xe[13], xe}) + $signed({14'd0, !omit_right})) >>> 1);
-`endif
 							vl_any <= 1'b0;
-`endif
 							k_par <= 1'b0;
+							ph_done <= 1'b0;
 							// (e_v - ddx on the edge's adder: ev_sum)
-							for (int i = 0; i < 6; i++) s_v[i] <= (omit_right && !wk_lr) ? ev_sum[i] : e_v[i];
+							for (int i = 0; i < 6; i++) s_v[i] <= spane(i, (omit_right && !wk_lr) ? ev_sum[i] : i < 4 ? e_v[i] : ev_out[i]);
 							// (1/w without the edge's integer bit: clampe)
-							s_v[A_W] <= (omit_right && !wk_lr) ? ev_sum[A_W] : val_t'({4'b0000, e_v[A_W][22:0]});
-							px <= (omit_right && !wk_lr) ? xs - 14'sd1 : xs;
-							pxe <= omit_right ? (wk_lr ? xe : xe - 14'sd1) : (wk_lr ? xe + 14'sd1 : xe - 14'sd1);
-							nx <= NX_N1;
+							// (a right-to-left omit-right start's 1/w clamped as every pixel's: FZ-35S algs3 c2a / c2b, rule SW-C2W)
+							s_v[A_W] <= (omit_right && !wk_lr) ? clamp23(ev_sum[A_W]) : ev_out[A_W];
+							px <= ls_px;
+							pxe <= ls_pxe;
+							wk_skip <= 1'b0;
+							// (the triangle's last line: no next one is worked out)
+							if (nx_y3) begin nx_last <= 1'b1; nx <= NX_DONE; end
+							else nx <= NX_N1;
 						end
 					end
 				end
@@ -2890,13 +3477,10 @@ module m2_te (
 				begin
 					k_prev <= fbclipdis || (k_wout && !win_in);
 					wk_first <= 1'b0;
-`ifdef TE_MIPMAP
 					vl_any <= 1'b1; vl_tri <= 1'b0;
-`endif
 					if (!v0_four) k_par <= !k_par;
-					for (int i = 0; i < 4; i++) s_v[i] <= clamp19(addsub(s_v[i], ddx[i], !wk_lr));
-					for (int i = 4; i < 6; i++) s_v[i] <= clamp23(addsub(s_v[i], ddx[i], !wk_lr));
-					s_v[A_W] <= clamp23(addsub(s_v[A_W], ddx[A_W], !wk_lr));
+					for (int i = 0; i < 4; i++) s_v[i] <= clamp19(addsub(s_v[i], ddx_sp[i], !wk_lr));
+					for (int i = 4; i < 7; i++) s_v[i] <= clamp23(addsub(s_v[i], ddx_sp[i], !wk_lr));
 					px <= wk_lr ? px + (v0_four ? 14'sd4 : 14'sd1) : px - (v0_four ? 14'sd4 : 14'sd1);
 				end
 			end
@@ -2912,8 +3496,9 @@ module m2_te (
 
 			// a vertex's field, from the list: X, Y and W's exponent are registers; the colours are scaled and made whole; all but X and Y go to the vertices' memory
 			// (by 1, the rest: the same number), when the multiplier's done. S_SORT reads none till long after
-			vm_v <= {vm_v[2:0], vf_v && vf_d >= 4'd2};
-			vm_c <= {vm_c[2:0], vf_d < 4'd6};
+			// (CPURD: X and Y go through by 1 too, for sv_ram's slots; vram's words 0 and 1 are read by no one)
+			vm_v <= {vm_v[2:0], vf_v};
+			vm_c <= {vm_c[2:0], vf_d < 4'd6 && vf_d >= 4'd2};
 			vm_a[0] <= {vslot, vf_d};
 			vm_a[1] <= vm_a[0]; vm_a[2] <= vm_a[1]; vm_a[3] <= vm_a[2];
 			if (vm_v[3])
@@ -2930,8 +3515,8 @@ module m2_te (
 			end
 			if (vf_v)
 			begin
-				fa <= fw_q;
-				fb <= vf_d < 4'd6 ? 32'h437f0000 : 32'h3f800000;     // 255, 1
+				fa <= vf_s ? vr_q : fw_q;
+				fb <= (vf_d < 4'd6 && vf_d >= 4'd2) ? 32'h437f0000 : 32'h3f800000;     // 255, 1
 			end
 
 			// ---- the next line ----
@@ -2963,33 +3548,45 @@ module m2_te (
 				end
 				NX_A1, NX_A2:
 				begin
-					// slope (NX_A1), then, if it stepped back, ddx (NX_A2); clamped at the end of that. 1/w always steps: with perspective
+					// slope (NX_A1), then, if it stepped back, ddx (NX_A2); the colours and u/w, v/w wrap (stepe), 1/w is clamped at the
+					// end of that. 1/w always steps: with perspective
 					// off too, Z (1/w) steps down the triangle (FZ-35S, bdahw v3); only U and V's divide is off then.
 					// (one adder a value for both: ev_sum)
 					for (int i = 0; i < 7; i++)
-						if ((i < 4 && !m_dshade) || ((i == A_UW || i == A_VW) && !es_cntl[1]) || i == A_W)
-							e_v[i] <= (nx == NX_A1 && step_back) ? ev_sum[i] : clampe(i, ev_sum[i]);
+						// (u/w, v/w step down the edges whatever DUScan says: FZ-35S algs dus3 / dus4, rule EW-X3)
+						if ((i < 4 && !m_dshade) || i >= 4)
+							e_v[i] <= stepe(i, ev_sum[i], nx == NX_A1 && step_back);
 					nx <= (nx == NX_A1 && step_back) ? NX_A2 : NX_LINE;
 				end
 				NX_LINE:
 				begin
-					logic signed [13:0] ny;
-					ny = du_scan ? y_n - 14'sd1 : y_n + 14'sd1;
-					if (ny == wk_y2)
+					// (the 11-bit row counter, rules EW-W3 / EW-W7: it wraps at 2048 both ways)
+					logic [10:0] ny;
+					ny = du_scan ? y_n[10:0] - 11'd1 : y_n[10:0] + 11'd1;
+					if (!wk_side && ny == wk_y2)
 					begin
+						wk_side <= 1'b1;
 						cf_short <= 14'sd0;
 						xystep <= wk_xys1; xstep <= wk_xst1; dy <= wk_dy1;
 						xe <= wk_x2;
-						if (wk_lr) omit_right <= 1'b1;
+						// (no omit-right at the knee with DSPOff: rule EW-W6)
+						if (wk_lr && !dsp_off) omit_right <= 1'b1;
 					end
-					y_n <= ny;
+					y_n <= $signed({3'b000, ny});
 					wss <= 4'd0;
-					// (the rows' products, a line on from the last's)
+					// (the rows' products, a line on from the last's; where the counter wraps, worked out again from the row: NX_ROW)
 					row_dn <= du_scan ? row_dn - 28'(db_dstride[10:0]) : row_dn + 28'(db_dstride[10:0]);
-					row_zn <= du_scan ? row_zn - 28'(db_dstride[10:0]) : row_zn + 28'(db_dstride[10:0]);
+					// (the Z buffer's rows are ZXClip apart, its own width, not the destination's stride: FZ-35S settle1 z, rule DB-ZS)
+					row_zn <= du_scan ? row_zn - 28'(db_zclip[26:16]) : row_zn + 28'(db_zclip[26:16]);
 					row_sn <= du_scan ? row_sn - 28'(db_sstride[10:0]) : row_sn + 28'(db_sstride[10:0]);
-					nx <= NX_DONE;
-					if (ny == wk_y3) nx_last <= 1'b1;
+					// (the source row is (y + SrcYOffset) & 0x7FF, FZ-35S colb3, colb4 n1 / n2: rule DB-SRCROW; it wraps there too)
+					nx <= (du_scan ? y_n[10:0] == 11'd0 || s_yn[10:0] == 11'd0 : y_n[10:0] == 11'h7ff || s_yn[10:0] == 11'h7ff) ? NX_ROW : NX_DONE;
+					// (the row y3 is drawn with DSPOff only: Bulldog ASIC Specification (1995) 6.6.5.7 p96: the lowest point only with DSPOff)
+					if (ny == wk_y3)
+					begin
+						if (dsp_off) nx_y3 <= 1'b1;
+						else nx_last <= 1'b1;
+					end
 				end
 				NX_ROW:
 				begin
@@ -2997,8 +3594,8 @@ module m2_te (
 					wss <= wss + 4'd1;
 					case (wss)
 						4'd0: begin mw_a <= 18'(y_n); mw_b <= 18'({1'b0, db_dstride[10:0]}); end
-						4'd1: begin mw_a <= 18'(z_yn); mw_b <= 18'({1'b0, db_dstride[10:0]}); end
-						4'd2: begin mw_a <= 18'(s_yn); mw_b <= 18'({1'b0, db_sstride[10:0]}); row_dn <= mw_r[27:0]; end
+						4'd1: begin mw_a <= 18'(z_yn); mw_b <= 18'({1'b0, db_zclip[26:16]}); end
+						4'd2: begin mw_a <= 18'(s_yn[10:0]); mw_b <= 18'({1'b0, db_sstride[10:0]}); row_dn <= mw_r[27:0]; end
 						4'd3: row_zn <= mw_r[27:0];
 						default: begin row_sn <= mw_r[27:0]; nx <= NX_DONE; end
 					endcase
@@ -3007,7 +3604,7 @@ module m2_te (
 			endcase
 
 			// ---- the register writes, last: a start wins ----
-			if (r_we)
+			if (r_we && !r_sup)
 				case (r_unit)
 					3'd0:
 						case (r_reg)
@@ -3022,6 +3619,10 @@ module m2_te (
 								if (mm_new[0])
 								begin
 									st <= I_STOP; l_end <= 1'b0; l_mid <= 1'b0; start_p <= 1'b0; run_stop <= 1'b0; end_set <= 32'h0;
+									// (a walk the source interlock holds ends without drawing the rest: on the chip the reset ends
+									// it, colb4's hung modes; every other walk is left to finish, as before. FZ-35S settle5 s1v
+									// suggests the chip's reset ends a running walk too: not modeled)
+									if (DBHANG && hg_stop) begin w_on <= 1'b0; hg_stop <= 1'b0; hg_fl <= 1'b1; end
 								end
 							end
 							9'd2: gc_idata <= md(gc_idata, r_d, r_mode);
@@ -3043,10 +3644,10 @@ module m2_te (
 								end
 							end
 							9'd4: gc_ddata <= md(gc_ddata, r_d, r_mode);
-							9'd5: gc_dcntl <= md(gc_dcntl, r_d, r_mode);
+							9'd5: gc_dcntl <= md(32'h0, r_d, r_mode);
 							9'd6:
 							begin
-								gc_iwp <= iwp_new;
+								gc_iwp <= {iwp_new[31:2], 2'b00};   // (its low 2 bits ignored: rule GC-LOW2)
 								// (what the TE has of the list past the old IWP may have been read before the CPU wrote it)
 								lb_inv <= 1'b1;
 							end
@@ -3058,26 +3659,26 @@ module m2_te (
 					3'd3:
 						if (r_reg[8])
 							case (r_reg[7:0])
-								8'd0: tm_cntl <= md(tm_cntl, r_d, r_mode);
-								8'd1: tm_ldcntl <= md(tm_ldcntl, r_d, r_mode);
-								8'd2: tm_addr <= md(tm_addr, r_d, r_mode);
-								8'd3: tm_pip <= md(tm_pip, r_d, r_mode);
-								8'd4: tm_tab <= md(tm_tab, r_d, r_mode);
-								8'd5: tm_lod0 <= md(tm_lod0, r_d, r_mode);
-								8'd6: tm_lod1 <= md(tm_lod1, r_d, r_mode);
-								8'd7: tm_lod2 <= md(tm_lod2, r_d, r_mode);
-								8'd8: tm_lod3 <= md(tm_lod3, r_d, r_mode);
-								8'd9: tm_src <= md(tm_src, r_d, r_mode);
-								8'd10: tm_count <= md(tm_count, r_d, r_mode);
-								8'd11: tm_uvmax <= md(tm_uvmax, r_d, r_mode);
-								8'd12: tm_uvmask <= md(tm_uvmask, r_d, r_mode);
-								8'd13: tm_st01 <= md(tm_st01, r_d, r_mode);
-								8'd14: tm_st23 <= md(tm_st23, r_d, r_mode);
-								8'd15: tm_exp <= md(tm_exp, r_d, r_mode);
-								8'd16: tm_c0 <= md(tm_c0, r_d, r_mode);
-								8'd17: tm_c1 <= md(tm_c1, r_d, r_mode);
-								8'd18: tm_c2 <= md(tm_c2, r_d, r_mode);
-								8'd19: tm_c3 <= md(tm_c3, r_d, r_mode);
+								8'd0: tm_cntl <= md(tm_cntl, r_d, tm_m);
+								8'd1: tm_ldcntl <= md(tm_ldcntl, r_d, tm_m);
+								8'd2: tm_addr <= md(tm_addr, r_d, tm_m);
+								8'd3: tm_pip <= md(tm_pip, r_d, tm_m);
+								8'd4: tm_tab <= md(tm_tab, r_d, tm_m);
+								8'd5: tm_lod0 <= r_d;
+								8'd6: tm_lod1 <= r_d;
+								8'd7: tm_lod2 <= r_d;
+								8'd8: tm_lod3 <= r_d;
+								8'd9: tm_src <= r_d;
+								8'd10: tm_count <= r_d;
+								8'd11: tm_uvmax <= r_d;
+								8'd12: tm_uvmask <= r_d;
+								8'd13: tm_st01 <= md(tm_st01, r_d, tm_m);
+								8'd14: tm_st23 <= md(tm_st23, r_d, tm_m);
+								8'd15: tm_exp <= md(tm_exp, r_d, tm_m);
+								8'd16: tm_c0 <= r_d;
+								8'd17: tm_c1 <= r_d;
+								8'd18: tm_c2 <= r_d;
+								8'd19: tm_c3 <= r_d;
 								default: ;
 							endcase
 					3'd4:
@@ -3117,7 +3718,16 @@ module m2_te (
 						endcase
 					default: ;
 				endcase
-			gc_ist <= ((r_we && r_unit == 3'd0 && r_reg == 9'd9) ? md(gc_ist, r_d, r_mode) : gc_ist) | ist_set;
+			begin : stat
+				logic [15:0] sn, su;
+				// (Status: a list's or the CPU's write, then the drawing's events; the bits it sets latch their interrupts)
+				sn = (r_we && !r_sup && r_unit == 3'd4 && r_reg == 9'd4) ? 16'(md(32'(db_stat), r_d, r_mode)) : db_stat;
+				su = (sn & ~db_stat) | st_ev;
+				if (CPUST) db_stat <= sn | st_ev;
+				gc_ist <= (((r_we && !r_sup && r_unit == 3'd0 && r_reg == 9'd9) ? md(gc_ist, r_d, r_mode) : gc_ist) & ~(df_cp ? 32'h000000ff : 32'h0))
+					| ist_set | (r_sup ? 32'h00004000 : 32'h0) | (r_x450 ? 32'h00002000 : 32'h0)
+					| (CPUST ? {13'd0, su[15], 2'd0, su[0], 3'd0, su[14], 11'd0} : 32'h0);
+			end
 		end
 	end
 	// verilator lint_on UNUSEDSIGNAL
@@ -3326,13 +3936,9 @@ module te_cache (
 	logic [15:0] q_eq;
 	always_comb for (int k = 0; k < 16; k++) q_eq[k] = qv[k] && qa[k] == l_a[QB-1:0];
 	always_ff @(posedge clk) begin q_hit <= |q_eq; fl2 <= st == C_FILL; end
-`ifdef TE_ZMIRROR
 	// (a line for the Z buffer's place goes to memory as any other, and each word to the Z buffer's copy in the clock memory takes it)
 	wire         q_mem = q_be == 8'h0 || (m_gnt && !m_busy && !f_rd);
 	wire         q_go = q_st == Q_WR && q_mem && !(q_sink && sink_wait);
-`else
-	wire         q_go = q_st == Q_WR && (q_sink ? !sink_wait : q_be == 8'h0 || (m_gnt && !m_busy && !f_rd));
-`endif
 	wire         q_end = q_go && q_n == 2'd3;
 	wire         q_push = b_go && b_n == 2'd3;
 	te_ram #(.W(64), .AW(6)) q_data (.clk, .we(b_go), .wa({q_wp, b_n}), .wd(d2_q), .re(1'b1), .ra({q_rp, q_n + 2'(q_go)}), .rd(q_d));
@@ -3416,25 +4022,19 @@ module te_cache (
 		end
 		else
 		begin
-			w32 = {2{wd[7:0], wd[15:8]}};
-			wbe = w_a[1] ? 4'b1100 : 4'b0011;
+			// (a four-pixel word: the walked pixel's lane at its own address parity (w_a[1]), the other lane's DSB, wd[16], at the other)
+			w32 = !w_four ? {2{wd[7:0], wd[15:8]}}
+				: {wd[7:0], w_a[1] ? wd[15] : wd[16], wd[14:8], wd[7:0], w_a[1] ? wd[16] : wd[15], wd[14:8]};
+			// (the mask's byte enables: 8, 4 the pixel at the lower address, high byte first; 2, 1 the other's)
+			wbe = w_a[1] ? {be[0], be[1], 2'b00} : {2'b00, be[2], be[3]};
 		end
 	wire  [7:0]  w_be = w_four ? 8'hff : w_a[2] ? {wbe, 4'h0} : {4'h0, wbe};
 
-`ifdef TE_ZMIRROR
 	assign m_req = st == C_FILL || iq_cnt != 2'd0 || q_st != Q_IDLE;
-`else
-	assign m_req = st == C_FILL || iq_cnt != 2'd0 || (q_st != Q_IDLE && !(q_st == Q_WR && q_sink));
-`endif
 	assign f_rd = st == C_FILL && fl2 && !q_hit && m_gnt && !(p_v[0] && p_v[1]);
 	assign m_rd = f_rd;
-`ifdef TE_ZMIRROR
 	assign m_we = q_st == Q_WR && m_gnt && q_be != 8'h0 && !(q_sink && sink_wait) && !f_rd;
 	assign m_sink = q_st == Q_WR && q_sink && q_mem;
-`else
-	assign m_we = q_st == Q_WR && m_gnt && q_be != 8'h0 && !q_sink && !f_rd;
-	assign m_sink = q_st == Q_WR && q_sink;
-`endif
 	assign m_a = q_st != Q_IDLE && !f_rd ? {4'h4, q_t, q_i, q_n} : {4'h4, l_a, 2'b00};
 	assign m_wd = q_d;
 	assign m_be = q_be;
@@ -4049,7 +4649,36 @@ module te_fetch (
 	input  logic [31:0] pip_c,
 	input  logic [31:0] c0,
 	input  logic [31:0] c1,
-	output logic [32:0] o               // s a r g b
+	output logic [32:0] o,              // s a r g b
+	// (the held words, rule R' / UP-U5 WINP: w_q the word this clock's texel is in, as read; with h_sel the texel comes out of
+	// the lane's window instead, h_w and h_w2 (or h_w twice when h_p2), the address's word first: a pixel without a lookup)
+	output logic [31:0] w_q,
+	// (rule UP-U5, WINP: the next word, and whether the depth is a power of two: one word; h_a0 the window's first word's address,
+	// its low bit)
+	output logic [31:0] w_q2,
+	output logic        w_p2,
+	input  logic        h_sel,
+	input  logic [31:0] h_w,
+	input  logic [31:0] h_w2,
+	input  logic        h_p2,
+	input  logic        h_a0,
+	// (rule UP-U4: the lane's unpacker output register, for the texel now in d1; y_o the output as merged, which the lane keeps)
+	input  logic [31:0] r_in,
+	output logic [31:0] y_o,
+	// (rule UP-U5: lt_ld a textured span's left texel, latched, lt_o that texel + 2: the address generator's, one for both ports;
+	// lt_use a lookup-off pixel reads lt_i, the port 0 unit's lt_o (both a clock before a4_off); lt_32 one word further (U5b, a
+	// clock before t_ra); w_ad the word address of w_q)
+	input  logic        lt_ld,
+	output logic [20:0] lt_o,
+	input  logic        lt_use,
+	input  logic [20:0] lt_i,
+	input  logic        lt_32,
+	// (rule CPU-TRAM: the CPU's read of TRAM word {c_ra, c_odd} while c_on (the TE stopped, its pipeline empty); the
+	// word comes out on w_q the clock after)
+	input  logic        c_on,
+	input  logic [10:0] c_ra,
+	input  logic        c_odd,
+	output logic [11:0] w_ad
 );
 	wire  [3:0]  texp_c = exp[3:0];
 	wire  [3:0]  texp_a = exp[7:4];
@@ -4064,10 +4693,15 @@ module te_fetch (
 	// (in halves, the even words and the odd, for ld_two; and so a word and the next are read together)
 	logic [31:0] t_q0, t_q1;
 	logic        t_sel;
-	te_ram #(.W(32), .AW(11)) tram0 (.clk, .we(ld_tram && (ld_two || !ld_ta[0])), .wa(ld_ta[11:1]), .wd(ld_d), .re(pe), .ra(t_ra0), .rd(t_q0));
-	te_ram #(.W(32), .AW(11)) tram1 (.clk, .we(ld_tram && (ld_two || ld_ta[0])), .wa(ld_ta[11:1]), .wd(ld_two ? ld_d2 : ld_d), .re(pe), .ra(t_ra[11:1]), .rd(t_q1));
+	te_ram #(.W(32), .AW(11)) tram0 (.clk, .we(ld_tram && (ld_two || !ld_ta[0])), .wa(ld_ta[11:1]), .wd(ld_d), .re(pe || c_on), .ra(c_on ? c_ra : t_ra0), .rd(t_q0));
+	te_ram #(.W(32), .AW(11)) tram1 (.clk, .we(ld_tram && (ld_two || ld_ta[0])), .wa(ld_ta[11:1]), .wd(ld_two ? ld_d2 : ld_d), .re(pe || c_on), .ra(c_on ? c_ra : t_ra[11:1]), .rd(t_q1));
+	always_ff @(posedge clk) if (c_on) t_sel <= c_odd; else if (pe) t_sel <= t_ra[0];
 	assign t_qa = t_sel ? t_q1 : t_q0;
 	assign t_qb = t_sel ? t_q0 : t_q1;
+	assign w_q = t_qa;
+	wire         tpow2 = tdepth == 6'd1 || tdepth == 6'd2 || tdepth == 6'd4 || tdepth == 6'd8 || tdepth == 6'd16 || tdepth == 6'd32;
+	assign w_q2 = t_qb;
+	assign w_p2 = tpow2;
 	te_ram #(.W(32), .AW(8)) pip (.clk, .we(r_pip || ld_pip), .wa(r_pip ? r_a : ld_pa), .wd(r_pip ? r_d : ld_d), .re(pe), .ra(p_ra), .rd(p_q));
 
 	logic [9:0]  a2_u, a3_u;
@@ -4077,7 +4711,37 @@ module te_fetch (
 	logic [7:0]  d2_at, d3_at;
 	logic        d2_st, d3_st;
 	wire  [20:0] a3_sum = 21'(vo) + 21'(a3_u);
-	wire  [26:0] a4_ad = 27'({lod0, 3'b000}) + 27'(a4_off) * 27'(tdepth);
+	// (the texel address steps by the depth only for a legal total depth, 1 2 3 4 6 8 12 16 24 32; any other steps 1 bit a texel,
+	// the field still tdepth wide: FZ-35S, fmtc, fmtc2, holes3, holes19 s3: rule UP-U1)
+	wire         tlegal = tdepth == 6'd1 || tdepth == 6'd2 || tdepth == 6'd3 || tdepth == 6'd4 || tdepth == 6'd6 || tdepth == 6'd8
+		|| tdepth == 6'd12 || tdepth == 6'd16 || tdepth == 6'd24 || tdepth == 6'd32;
+	wire  [5:0]  tstep = tlegal ? tdepth : 6'd1;
+	wire  [26:0] a4_ad = 27'({lod0, 3'b000}) + 27'(a4_off) * 27'(tstep);
+	wire  [11:0] a4_x = a4_ad[16:5] + 12'(lt_32);
+	logic [20:0] lt_off;
+	assign lt_o = lt_off + 21'd2;
+	logic [11:0] t_rq;
+	assign w_ad = t_rq;
+	// (a pixel without a lookup: its address's word in the lane's window, the other after it, round the 64 bits)
+	wire         h_hi = t_rq[0] ^ h_a0;
+	wire  [31:0] sh_a = h_sel ? ((h_hi && !h_p2) ? h_w2 : h_w) : t_qa, sh_b = h_sel ? ((h_hi || h_p2) ? h_w : h_w2) : t_qb;
+	// The unpacker's output Y (Y[k] = TRAM bit p + d - 1 - k: the texel right-justified, the bits before it above) holds what the
+	// window of the texel's word and the next shows: Y[k] for k up to the texel's last bit's place from its word's start (u_be);
+	// the bits past that are the lane's output register's (r_in), which keeps them from the reads before, of any format
+	// (FZ-35S, holes3, 5, 8, 11, 19 s3: rules UP-U4, U4r). A texel whose last bit is bit 10 of its
+	// word reads bits 23-31 of the word before from bits 23-31 of that end word, Y[11..19], for every field and the register alike
+	// (holes5, holes20, holes21: rules UP-U6, U4r): a 9-bit select on the shifter's output. Formats in the spec's table read only
+	// Y[0 .. d - 1], and none of 12 bits or more ends at bit 10, so they are as before
+	wire  [6:0]  u_be = 7'(d1_bit) + 7'(tdepth) - 7'd1;
+	wire         u_str = u_be >= 7'd32 && u_be < 7'd64;
+	wire         u_e10 = u_be[4:0] == 5'd10 && u_be < 7'd64;
+	wire  [8:0]  u_w9 = u_str ? {sh_b[16], sh_b[31:24]} : {sh_a[16], sh_a[31:24]};   // (the end word's bits 23-31: its big-endian low nine)
+	wire  [31:0] u_sh = 32'({sh_a[7:0], sh_a[15:8], sh_a[23:16], sh_a[31:24], sh_b[7:0], sh_b[15:8], sh_b[23:16], sh_b[31:24]} >> (7'd64 - 7'(d1_bit) - 7'(tdepth)));
+	logic [4:0]  d1_lim;                // (Y's last bit from the window: Y[k] for k <= d1_lim)
+	logic [31:0] y_m;
+	always_comb
+		for (int k = 0; k < 32; k++) y_m[k] = 5'(k) <= d1_lim ? d1_sh[k] : r_in[k];
+	assign y_o = y_m;
 
 	logic [31:0] d1_tx, d1_sh;
 	logic [7:0]  d1_rt, d1_gt, d1_bt;
@@ -4087,8 +4751,10 @@ module te_fetch (
 	always_comb
 	begin
 		logic [7:0] mk;
+		logic [4:0] m;
 		mk = 8'((9'd1 << texp_c) - 9'd1);
-		d1_tx = d1_sh;
+		m = 5'(tdepth - 6'd1);
+		d1_tx = y_m;
 		d1_rt = 8'h0; d1_gt = 8'h0; d1_bt = 8'h0;
 		if (texp_lit && texp_col)
 		begin
@@ -4113,15 +4779,50 @@ module te_fetch (
 		begin
 			d1_idx = 8'(d1_tx) & 8'((9'd1 << texp_c) - 9'd1);
 			d1_tx = d1_tx >> texp_c;
+			// (colour select texture: the index itself on the blue channel, the offset not added, red and green 0: BDA 6.8.4.3.1; FZ-35S,
+			// fmtc ctexidx=blue, fmtc2 and fmtc3 18 cells each)
+			d1_bt = d1_idx;
 		end
 		d1_at = 8'h0;
 		if (texp_alp)
 		begin
-			d1_at = 8'(d1_tx) & 8'((9'd1 << texp_a) - 9'd1);
+			// (an indexed texel's alpha with 5 or 6 index bits: an OR of two taps, Y >> 1 | Y >> 4 and Y >> 2 | Y >> 7; the other
+			// index depths as the split (FZ-35S, fmtc*, holes3 I5 A7 20 / 20: rule UP-U2; no such format
+			// is in the spec's table)
+			if (texp_col && !texp_lit && texp_c == 4'd5) d1_at = 8'((y_m >> 1) | (y_m >> 4)) & 8'((9'd1 << texp_a) - 9'd1);
+			else if (texp_col && !texp_lit && texp_c == 4'd6) d1_at = 8'((y_m >> 2) | (y_m >> 7)) & 8'((9'd1 << texp_a) - 9'd1);
+			else d1_at = 8'(d1_tx) & 8'((9'd1 << texp_a) - 9'd1);
 			if (texp_a == 4'd4) d1_at = {d1_at[4:0], 3'b000} | {1'b0, d1_at[7:1]};
 			d1_tx = d1_tx >> texp_a;
 		end
-		d1_st = texp_ssb && d1_tx[0];
+		// (the SSB at its place m = d - 1 outside the spec's table: an OR of taps by m, FZ-35S fmtc, holes3, holes5, holes8: rules
+		// UP-U3a, U3b, U3c; the odd m of the table formats read their own bit)
+		d1_st = d1_tx[0];
+		if (!texp_lit)
+			case (m)
+				5'd2: d1_st = y_m[3] | y_m[0];
+				5'd4: d1_st = y_m[5] | y_m[0];
+				5'd6: d1_st = y_m[7] | y_m[0];
+				5'd8: d1_st = y_m[11] | y_m[0];
+				5'd9: d1_st = y_m[11] | y_m[1];
+				5'd10: d1_st = y_m[11] | y_m[0];
+				5'd12: d1_st = y_m[15] | y_m[5] | y_m[0];
+				5'd13: d1_st = y_m[15] | y_m[5];
+				5'd14: d1_st = y_m[15] | y_m[0];
+				default: ;
+			endcase
+		else
+			case (m)
+				5'd22: d1_st = y_m[23] | y_m[0];
+				5'd24: d1_st = y_m[31] | y_m[19] | y_m[11] | y_m[0];
+				5'd28: d1_st = y_m[31] | y_m[5] | y_m[0];
+				default: ;
+			endcase
+		d1_st = texp_ssb && d1_st;
+		// (a literal texel through the PIP: its index is the blue component after the 5 -> 8 expansion, the low byte at 8,8,8; FZ-35S,
+		// fmtc litpip=bexp, fmtc2 and fmtc3 6 cells each. It replaces dsbrules' {SSB, alpha7}, a choice that
+		// fitted dsb cells 142, 143)
+		if (texp_lit) d1_idx = d1_bt;
 	end
 
 	// a texel, the palette's entry to hand
@@ -4132,25 +4833,29 @@ module te_fetch (
 		logic [31:0] c;
 		logic [31:0] pv;
 		logic [6:0] a7;
-		pv = texp_col ? p_q : 32'h0;
+		logic cst;
+		// (a texel with no index bits reads the PIP at IndexOffset: BDA 6.8.5.4; FZ-35S, fmtc noidx=pipoff,
+		// fmtc2 and fmtc3 10 cells each)
+		pv = p_q;
+		// (colour select texture: an alpha or SSB select of the PIP gives the texel's own field, the PIP bypassed: fmtc pipbypass,
+		// fmtc2 and fmtc3 10 cells each)
+		cst = pip_c[10:8] == 3'd1;
+		// (reserved selects 3-7 act as 0, the constant: FZ-35S settle2 PS, settle6a c 185 / 185, rule TM-P2)
 		case (pip_c[16:14])
-			3'd0: d3_os = d3_st ? c1[31] : c0[31];
 			3'd1: d3_os = d3_st;
-			3'd2: d3_os = pv[31];
-			default: d3_os = 1'b0;
+			3'd2: d3_os = cst ? d3_st : pv[31];
+			default: d3_os = d3_st ? c1[31] : c0[31];
 		endcase
 		c = d3_st ? c1 : c0;
 		case (pip_c[10:8])
-			3'd0: begin d3_or = c[23:16]; d3_og = c[15:8]; d3_ob = c[7:0]; end
 			3'd1: begin d3_or = d3_r; d3_og = d3_g; d3_ob = d3_b; end
 			3'd2: begin d3_or = pv[23:16]; d3_og = pv[15:8]; d3_ob = pv[7:0]; end
-			default: begin d3_or = 8'h0; d3_og = 8'h0; d3_ob = 8'h0; end
+			default: begin d3_or = c[23:16]; d3_og = c[15:8]; d3_ob = c[7:0]; end
 		endcase
 		case (pip_c[13:11])
-			3'd0: a7 = c[30:24];
 			3'd1: a7 = d3_at[6:0];
-			3'd2: a7 = pv[30:24];
-			default: a7 = 7'h0;
+			3'd2: a7 = cst ? d3_at[6:0] : pv[30:24];
+			default: a7 = c[30:24];
 		endcase
 		d3_oa = {a7, a7[6]};
 	end
@@ -4161,14 +4866,19 @@ module te_fetch (
 		begin
 			a2_u <= u < umax ? u : umax;
 			a3_u <= a2_u;
-			a4_off <= a3_sum;
-			t_ra <= a4_ad[16:5];
-			t_ra0 <= 11'(a4_ad[16:6]) + 11'(a4_ad[5]);
-			t_sel <= t_ra[0];
+			if (lt_ld) lt_off <= a3_sum;
+			a4_off <= lt_use ? lt_i : a3_sum;
+			t_ra <= a4_x;
+			t_ra0 <= 11'(a4_x[11:1]) + 11'(a4_x[0]);
+			t_rq <= t_ra;
 			a5_bit <= a4_ad[4:0];
 			d1_bit <= a5_bit;
 			// (the word's big-endian: a texel's bits run from its first bit down, whatever its size, and it ends in bit 0)
-			d1_sh <= 32'({t_qa[7:0], t_qa[15:8], t_qa[23:16], t_qa[31:24], t_qb[7:0], t_qb[15:8], t_qb[23:16], t_qb[31:24]} >> (7'd64 - 7'(d1_bit) - 7'(tdepth)));
+			// (one shifter: its input the held word and 0s for a pixel without a lookup. Synthesis, in one build's fit: with fetch_b's held
+			// path gone this is 54 ALUTs less than two shift expressions; with it, 72 more)
+			// (U6: Y[11..19] from the end word's bits 23-31, the low nine of its big-endian form)
+			d1_sh <= u_e10 ? {u_sh[31:20], u_w9, u_sh[10:0]} : u_sh;
+			d1_lim <= u_e10 && !u_str ? 5'd19 : u_be >= 7'd31 ? 5'd31 : 5'(u_be);
 			d2_r <= d1_rt; d2_g <= d1_gt; d2_b <= d1_bt; d2_at <= d1_at; d2_st <= d1_st;
 			p_ra <= pip_c[7:0] + d1_idx;
 			d3_r <= d2_r; d3_g <= d2_g; d3_b <= d2_b; d3_at <= d2_at; d3_st <= d2_st;
@@ -4326,5 +5036,8 @@ module te_fmul (
 	wire  [9:0]  er = mr[24] ? p2_e + 10'd1 : p2_e;
 	always_ff @(posedge clk)
 		if (p2_z || er[9] || er == 10'd0) r <= 32'h0;
+		// (past the largest float: infinity, which stays so when multiplied again: a colour slot of a long chain of vertices without
+		// SHAD, x 255 each, gives a start of 0, FZ-35S holes10 chains of 18: rule SU-M255. Before, the exponent wrapped)
+		else if (er[8]) r <= {p2_s, 8'hff, 23'h0};
 		else r <= {p2_s, er[7:0], mr[24] ? mr[23:1] : mr[22:0]};
 endmodule

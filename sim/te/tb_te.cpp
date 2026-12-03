@@ -481,7 +481,7 @@ static void clock1()
 				unsigned(t->rootp->m2_te__DOT__mm_dst), unsigned(t->rootp->m2_te__DOT__mm_n), int(t->rootp->m2_te__DOT__mm_pip), int(t->rootp->m2_te__DOT__mm_cmp),
 				unsigned(t->rootp->m2_te__DOT__tm_count), unsigned(t->rootp->m2_te__DOT__tm_exp));
 		{
-			// an uncompressed TEXLOAD (TE_UNCOMPRESSED): as it starts, its registers and the TRAM word that follows it; 4 clocks after it
+			// an uncompressed TEXLOAD: as it starts, its registers and the TRAM word that follows it; 4 clocks after it
 			// ends (its last word written), every word it filled against the BDA spec's copy (6.8.2.8, as MAME's load_texture: each row
 			// TXTLDWIDTH 31:16 bits, rows TXTLDWIDTH 15:0 bits apart in the source), the last word's bits after the load's end from the
 			// source word that holds its last bit, at the same places (the FZ-35S, tehw v8 page 3c), and the word after it kept
