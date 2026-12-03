@@ -48,8 +48,8 @@ set_global_assignment -name ECO_OPTIMIZE_TIMING ON
 set_global_assignment -name PERIPHERY_TO_CORE_PLACEMENT_AND_ROUTING_OPTIMIZATION ON
 set_global_assignment -name PHYSICAL_SYNTHESIS_ASYNCHRONOUS_SIGNAL_PIPELINING ON
 set_global_assignment -name ALM_REGISTER_PACKING_EFFORT MEDIUM
-# seed 11: the default build's (it meets timing with this tree)
-set_global_assignment -name SEED 11
+# seed 5: the default build's (it met setup and hold at all four timing corners in a fit of this design)
+set_global_assignment -name SEED 5
 
 # Every build: no lfd / stfd family and no string instructions in the CPUs (rtl/ppc_pipe.sv): each takes the 602's emulation trap,
 # 0x1600 (user's manual 4.5.18). A real 602 traps the strings and an lfd of anything but an exact normal single, and runs stfd and
@@ -83,22 +83,22 @@ set_global_assignment -name VERILOG_MACRO "DSPP_FAST=1"
 
 # Heat of Eleven's build: its Low Res draws 640 x 240, a Z buffer larger than the default build's, so its Z buffer is in the SDRAM board's
 # memory, as Battle Tryst's (in block RAM it needs 38 blocks of Z, and with release 20261110's 32 KB caches that doesn't fit: 678 M10K of
-# 553). No gun board (the YMZ280B and the guns are the gun games'), and a seed that meets timing with
-# this tree (4). The CPUs' caches are the OSD's choice, 32 KB a side or less ("4 KB as the 602"). The small memories are in block RAM, as the
+# 553). No gun board (the YMZ280B and the guns are the gun games'), and seed 11 (it met setup and hold at all four timing corners in a fit of this design).
+# The CPUs' caches are the OSD's choice, 32 KB a side or less ("4 KB as the 602"). The small memories are in block RAM, as the
 # other builds' (SMALL_MEMS, which put them in logic, was for when Heat's Z buffer was in block RAM).
 # Its RBF goes in _Arcade/cores as KonamiM2Heat_<date>.rbf, the name its MRA asks for (a KonamiM2_... name would also be found by the other MRAs' "KonamiM2")
 #set_global_assignment -name VERILOG_MACRO "Z_SDRAM=1"
 #set_global_assignment -name VERILOG_MACRO "NO_GUN_BOARD=1"
 #set_global_assignment -name VERILOG_MACRO "PPC_REGS_BRAM=1"
-#set_global_assignment -name SEED 4
+#set_global_assignment -name SEED 11
 
 # The CPUs' caches, KB a side (rtl/m2_boot.sv): 4 is the 602's own (the real board's speed and slowdowns, and much less block RAM);
 # without it, 32
 #set_global_assignment -name VERILOG_MACRO "PPC_CACHE_KB=4"
 # Battle Tryst's build: its 800 x 300 Z buffer in the SDRAM board's memory, and what the game doesn't use left out to make room for its compressed
 # texture loads, the MPEG unit's control and the CD streaming (see rtl/m2_te.sv and rtl/ppc_pipe.sv). Its RBF goes in _Arcade/cores as
-# KonamiM2Tryst_<date>.rbf, the name its MRA asks for. It needs the SDRAM board. (Seed 5: it meets
-# timing with this tree)
+# KonamiM2Tryst_<date>.rbf, the name its MRA asks for. It needs the SDRAM board. (Seed 7:
+# it met setup and hold at all four timing corners in a fit of this design)
 #set_global_assignment -name VERILOG_MACRO "Z_SDRAM=1"
 #set_global_assignment -name VERILOG_MACRO "CD_STREAM=1"
 #set_global_assignment -name VERILOG_MACRO "MPEG_CTL=1"
@@ -109,7 +109,7 @@ set_global_assignment -name VERILOG_MACRO "DSPP_FAST=1"
 #set_global_assignment -name VERILOG_MACRO "PPC_REGS_BRAM=1"
 #set_global_assignment -name VERILOG_MACRO "TE_COMPRESSED=1"
 #set_global_assignment -name VERILOG_MACRO "TE_NO_FB32=1"
-#set_global_assignment -name SEED 5
+#set_global_assignment -name SEED 7
 
 # Hell Night's build: the default build (the YMZ280B and the guns) with the Z buffer in the SDRAM board's memory, as High Res draws
 # 512 x 384 and its Z buffer (384 KB) is larger than block RAM holds. Its MRA's board byte sets bit 4, the arcade monitor's raster and
@@ -117,7 +117,7 @@ set_global_assignment -name VERILOG_MACRO "DSPP_FAST=1"
 # cache (Z_CACHE_IB=11; 4 KB without it: the Z path is what Hell Night's lists wait for), and what Hell Night doesn't use left out, as in Battle Tryst's build but
 # for the discards (a census of its attract and its gameplay in the M2 emulator). The CPUs' caches fixed at 32 KB (PPC_CACHE_KB: no
 # OSD size option there, which frees the room the CPU 2 decrementer option needs). CRT Adjust's vertical shift for 416 lines
-# (CRT_VTOTAL; 262 without it). Seed 5 (it meets timing with this tree)
+# (CRT_VTOTAL; 262 without it). Seed 5 (it met setup and hold at all four timing corners in a fit of this design)
 #set_global_assignment -name VERILOG_MACRO "Z_SDRAM=1"
 #set_global_assignment -name VERILOG_MACRO "Z_CACHE_IB=11"
 #set_global_assignment -name VERILOG_MACRO "TE_NO_FB32=1"
@@ -128,9 +128,9 @@ set_global_assignment -name VERILOG_MACRO "DSPP_FAST=1"
 # Tobe! Polystars' build: the default build without the gun games' sub board (NO_GUN_BOARD: no guns, no crosshairs or gun settings,
 # no YMZ280B), as its board has neither (MAME 0.289's konamim2.cpp: polystar() adds no YMZ280B and has no gun inputs). Its Z
 # buffer, caches and register files are the default build's. Its RBF goes in _Arcade/cores as KonamiM2Polystars_<date>.rbf, the
-# name its MRA asks for. Seed 5
+# name its MRA asks for. Seed 11 (it met setup and hold at all four timing corners in a fit of this design)
 #set_global_assignment -name VERILOG_MACRO "NO_GUN_BOARD=1"
-#set_global_assignment -name SEED 5
+#set_global_assignment -name SEED 11
 
 # disable bilinear filtering when downscaling
 set_global_assignment -name VERILOG_MACRO "MISTER_DOWNSCALE_NN=1"
