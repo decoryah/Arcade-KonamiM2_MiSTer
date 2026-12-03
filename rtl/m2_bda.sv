@@ -54,9 +54,17 @@ module m2_bda (
 		ln <= ln_nx;
 	assign line = ln;
 
+	// A line of 0 comes on the frame's last line, the one before VLOC 1 (VLOC 262, or 416 on the arcade raster), as MAME's line 0
+	// comes at the wrap of its count (3dom2.cpp set_vint_timer): the OS video driver (devices/bdavideo/bdavideo.c) writes
+	// VLINE0 = 0 and enables INT_BDA_V0 to start its beam FIRQ, which then schedules each next line itself. Without it a boot
+	// whose driver didn't schedule a line by other means never gets a view's signals: the TE driver keeps every list waiting
+	// (IMSA's black screen on the console build). VLOC itself never reads 0.
+	wire [10:0] vtot = arc ? 11'd416 : 11'd262;
+	wire [10:0] vl0 = vint[30:20] == 11'd0 ? vtot : vint[30:20];
+	wire [10:0] vl1 = vint[14:4] == 11'd0 ? vtot : vint[14:4];
 	wire ln_ok = ln_end;
-	wire vhit0 = ln_ok && vl(ln_nx) == vint[30:20] && vint[30:20] != 11'd0;
-	wire vhit1 = ln_ok && vl(ln_nx) == vint[14:4] && vint[14:4] != 11'd0;
+	wire vhit0 = ln_ok && vl(ln_nx) == vl0;
+	wire vhit1 = ln_ok && vl(ln_nx) == vl1;
 
 	always_comb
 	begin
