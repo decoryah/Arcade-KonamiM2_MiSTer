@@ -3,7 +3,11 @@
 // start in MAME, so that's what it made). Bytes MAME's list changed and this one didn't can't be told from what the CPU did since, so those
 // are only counted, by 64 KB page. TRAM isn't dumped: it stays from the dump before.
 //
-//   tb_te [-d dir] [-slow] [-ppm prefix] [-v] k [k ...]
+//   tb_te [-d dir] [-slow] [-ppm prefix] [-v] [-feed N] k [k ...]
+//
+// -feed N: a list that ends at IWP is run as Mercury's low-latency drawing feeds it: the TE started on an empty list (IWP = its start),
+// then IWP moved on by 4 to 4 * N bytes (often into an instruction) every 200 to 3,000 clocks, to the dump's IWP; the bytes written must
+// be MAME's all the same. (A list that ends by an instruction, IWP 0 in the arcade dumps, runs as without it.)
 #include "Vm2_te.h"
 #include "verilated.h"
 #ifdef TE_PROF
@@ -26,6 +30,13 @@ static uint64_t clocks;
 static bool slow, rand_lat;       // (-rand: each read's latency its own, 4 to 40 clocks)
 static uint32_t rnd = 12345;
 static uint32_t rn() { rnd = rnd * 1103515245 + 12345; return rnd >> 16; }
+static int feed;                   // (-feed N: see above; its own random numbers, so -rand's latencies stay as they were)
+static int moveat2 = -1;           // (-at2 K: started with IWP at the list's middle, set to its end K clocks after the start: swept over K the
+                                   // write meets the list's own register writes of the first half)
+static int moveat = -1;            // (-at K: started empty, then IWP set to the list's end in one write, K clocks after the start: swept over K
+                                   // it puts the write in every clock of the flush the empty start makes, the clock it ends in too)
+static uint32_t frnd = 777;
+static uint32_t fn() { frnd = frnd * 1103515245 + 12345; return frnd >> 16; }
 
 static uint64_t rd64(uint32_t a)
 {
@@ -40,6 +51,8 @@ struct Rd { uint32_t a; int beat; uint64_t at; };
 static std::deque<Rd> rq;
 static uint64_t writes, reads;
 #ifdef TE_PROF
+// (an uncompressed TEXLOAD's TRAM against the spec's copy, checked as each ends: the loads, the words checked, the words wrong)
+static uint64_t unc_loads, unc_words, unc_bad;
 static uint64_t st_n[128];
 static const char *st_name[] = { "I_STOP", "I_FLUSH", "I_FETCH", "I_REGS", "I_REGW", "I_AFTER", "T_LOAD", "T_MM",
 	"V_NEXT", "V_FIELD", "V_DONE",
@@ -287,7 +300,11 @@ static void clock1()
 #ifdef Z_SDRAM
 			// every line put in the SDRAM's queue (TE_ZP=file), against what reaches the chip (TE_ZL)
 			static FILE *fzp = getenv("TE_ZP") ? fopen(getenv("TE_ZP"), "w") : nullptr;
-			if (fzp && q->m2_te__DOT__zmem__DOT__push) fprintf(fzp, "W %07x\n", unsigned(q->m2_te__DOT__zl_wa) << 5);
+			// (with who put it there: the Z cache, or the color cache's line for the Z buffer, its byte enables, and whether the
+			// fast clear's map had the line, so that it was made whole with the clear's value)
+			if (fzp && q->m2_te__DOT__zmem__DOT__push)
+				fprintf(fzp, "W %07x %s be %08x old %d fast %d clock %llu\n", unsigned(q->m2_te__DOT__zl_wa) << 5, q->m2_te__DOT__zc_we ? "zcache" : "color",
+					unsigned(q->m2_te__DOT__zl_wbe), int(q->m2_te__DOT__sk_old), int(q->m2_te__DOT__sk_fast), (unsigned long long)clocks);
 #endif
 		}
 		// the watched pixel's Z test (V1), and every Z write to its Z address
@@ -464,6 +481,64 @@ static void clock1()
 				unsigned(t->rootp->m2_te__DOT__mm_dst), unsigned(t->rootp->m2_te__DOT__mm_n), int(t->rootp->m2_te__DOT__mm_pip), int(t->rootp->m2_te__DOT__mm_cmp),
 				unsigned(t->rootp->m2_te__DOT__tm_count), unsigned(t->rootp->m2_te__DOT__tm_exp));
 		{
+			// an uncompressed TEXLOAD (TE_UNCOMPRESSED): as it starts, its registers and the TRAM word that follows it; 4 clocks after it
+			// ends (its last word written), every word it filled against the BDA spec's copy (6.8.2.8, as MAME's load_texture: each row
+			// TXTLDWIDTH 31:16 bits, rows TXTLDWIDTH 15:0 bits apart in the source), the last word's bits after the load's end from the
+			// source word that holds its last bit, at the same places (the FZ-35S, tehw v8 page 3c), and the word after it kept
+			static bool armed = false;
+			static int due = 0;
+			static uint32_t u_src, u_ldc, u_cnt, u_uvm, u_dst, u_next;
+			auto *q = t->rootp;
+			auto tram = [&](uint32_t i) -> uint32_t {
+				i &= 4095;
+				return i & 1 ? q->m2_te__DOT__fetch_a__DOT__tram1__DOT__mem[i >> 1] : q->m2_te__DOT__fetch_a__DOT__tram0__DOT__mem[i >> 1];
+			};
+			auto bswap = [](uint32_t v) { return (v >> 24) | ((v >> 8) & 0xff00) | ((v << 8) & 0xff0000) | (v << 24); };
+			auto ram8 = [&](uint64_t a) -> uint32_t { return ram[uint32_t(a - RAM_BASE) & (RAM_SIZE - 1)]; };
+			if (!strcmp(st_name[s], "T_MM") && strcmp(st_name[was], "T_MM") && q->m2_te__DOT__mm_unc)
+			{
+				armed = true;
+				u_src = q->m2_te__DOT__tm_src; u_ldc = q->m2_te__DOT__tm_ldcntl; u_cnt = q->m2_te__DOT__tm_count & 0x0fffffff;
+				u_uvm = q->m2_te__DOT__tm_uvmax; u_dst = (q->m2_te__DOT__tm_lod0 & 0x3fff) >> 2;
+				const uint64_t total = uint64_t(u_cnt) * (u_uvm >> 16);
+				u_next = tram(u_dst + uint32_t((total + 31) >> 5));
+			}
+			if (armed && strcmp(st_name[s], "T_MM") && !due) due = 4;
+			if (due && !--due)
+			{
+				armed = false;
+				const uint32_t drow = u_uvm >> 16, srow = u_uvm & 0xffff;
+				const uint64_t sb = uint64_t(u_src) * 8 + (u_ldc & 7), total = uint64_t(u_cnt) * drow, nw = (total + 31) >> 5;
+				std::vector<uint32_t> w(nw, 0);
+				for (uint64_t r = 0; r < u_cnt; r++)
+					for (uint32_t j = 0; j < drow; j++)
+					{
+						const uint64_t sbit = sb + r * srow + j, d = r * drow + j;
+						if ((ram8(sbit >> 3) >> (7 - (sbit & 7))) & 1) w[d >> 5] |= 0x80000000u >> (d & 31);
+					}
+				if (total & 31)
+				{
+					const uint64_t last = sb + uint64_t(u_cnt - 1) * srow + drow - 1, a = (last >> 5) << 2;
+					const uint32_t sw = (ram8(a) << 24) | (ram8(a + 1) << 16) | (ram8(a + 2) << 8) | ram8(a + 3);
+					w[nw - 1] |= sw & (0xffffffffu >> (total & 31));
+				}
+				unc_loads++;
+				int shown = 0;
+				for (uint64_t i = 0; i <= nw; i++)
+				{
+					const uint32_t want = i < nw ? w[i] : u_next, got = i < nw ? bswap(tram(u_dst + uint32_t(i))) : tram(u_dst + uint32_t(i));
+					unc_words++;
+					if (got != want)
+					{
+						unc_bad++;
+						if (shown++ < 4)
+							printf("  uncompressed load src %08x.%u rows %u x %u bits (stride %u) dst %04x: word %llu of %llu is %08x, the spec's %08x\n", u_src,
+								u_ldc & 7, u_cnt, drow, srow, u_dst * 4, (unsigned long long)i, (unsigned long long)nw, got, want);
+					}
+				}
+			}
+		}
+		{
 			static FILE *fev = getenv("TE_EV") ? fopen(getenv("TE_EV"), "w") : nullptr;
 			if (fev && s != was) fprintf(fev, "%d %llu\n", s, (unsigned long long)clocks);
 		}
@@ -638,6 +713,9 @@ int main(int argc, char **argv)
 		else if (a == "-rand") rand_lat = true;
 		else if (a == "-ppm") pfx = argv[++i];
 		else if (a == "-v") verbose = true;
+		else if (a == "-feed") feed = atoi(argv[++i]);
+		else if (a == "-at") moveat = atoi(argv[++i]);
+		else if (a == "-at2") moveat2 = atoi(argv[++i]);
 		else ks.push_back(atoi(argv[i]));
 	}
 	t = new Vm2_te;
@@ -647,6 +725,9 @@ int main(int argc, char **argv)
 	for (int i = 0; i < 300; i++) clock1();
 #ifdef Z_SDRAM
 	while (!t->sd_ready) clock1();
+	// (TE_ZJUNK: the Z memory starts full of 0xa5, not 0, as a board's holds the frame before: a line a clearing list failed to
+	// put there shows, where 0 would look cleared)
+	if (getenv("TE_ZJUNK")) std::fill(zram.begin(), zram.end(), 0xa5);
 #endif
 
 	wrote.resize(RAM_SIZE);
@@ -679,18 +760,94 @@ int main(int argc, char **argv)
 
 		// the registers. Not TEICNTL, TEDCNTL's action is the list's only
 		for (uint32_t r : { 0u, 2u, 4u, 5u, 6u, 7u, 8u, 9u }) cpu_write(r * 4, be32(te, r * 4));
-		cpu_write(0x4000, be32(te, 0x4000));
-		for (uint32_t o = 0x6000; o < 0x6000 + 0x400 + 21 * 4; o += 4) cpu_write(o, be32(te, o));
-		for (uint32_t o = 0x8000; o < 0x8000 + 34 * 4; o += 4) cpu_write(o, be32(te, o));
+		// (TE_KEEPREGS: after the first list the engine keeps the registers its own lists left, as on a board; a difference then
+		// is a register this engine left unlike the emulator, or one the CPU wrote between two lists)
+		static bool regs_done;
+		if (!(getenv("TE_KEEPREGS") && regs_done))
+		{
+			cpu_write(0x4000, be32(te, 0x4000));
+			for (uint32_t o = 0x6000; o < 0x6000 + 0x400 + 21 * 4; o += 4) cpu_write(o, be32(te, o));
+			for (uint32_t o = 0x8000; o < 0x8000 + 34 * 4; o += 4) cpu_write(o, be32(te, o));
+		}
+		regs_done = true;
 
 		uint64_t c0 = clocks;
 		writes = reads = 0;
 #ifdef Z_SDRAM
 		zreads = zwrites = 0;
 #endif
-		cpu_write(0x000c, 0x21);
-		while (t->busy && clocks - c0 < 60000000ull) clock1();
-		if (t->busy) { printf("k %d: still busy at %llu clocks\n", k, (unsigned long long)(clocks - c0)); 
+		const uint32_t iwp_end = be32(te, 6 * 4), list0 = be32(te, 2 * 4);
+		const uint32_t room = (iwp_end - list0) & 0x3fffffff;
+		if (moveat2 >= 0 && iwp_end != 0 && room >= 16 && room < 0x100000)
+		{
+			cpu_write(6 * 4, (iwp_end & 0xc0000000) | ((list0 + ((room / 2) & ~3u)) & 0x3fffffff));
+			cpu_write(0x000c, 0x21);
+			for (int i = 0; i < moveat2; i++) clock1();
+			cpu_write(6 * 4, iwp_end);
+			for (int i = 0; i < 2000; i++) clock1();
+			while (t->busy && clocks - c0 < 60000000ull) clock1();
+		}
+		else if (moveat >= 0 && iwp_end != 0 && room != 0 && room < 0x100000)
+		{
+			cpu_write(6 * 4, (iwp_end & 0xc0000000) | (list0 & 0x3fffffff));
+			cpu_write(0x000c, 0x21);
+			for (int i = 0; i < moveat; i++) clock1();
+			cpu_write(6 * 4, iwp_end);
+			// (a list that was never taken up leaves the TE idle at once: the memory's hash then isn't the whole run's)
+			for (int i = 0; i < 2000; i++) clock1();
+			while (t->busy && clocks - c0 < 60000000ull) clock1();
+		}
+		else if (feed > 0 && iwp_end != 0 && room != 0 && room < 0x100000)
+		{
+			// Mercury's way: started empty, IWP moved along (in the dump's form: its top bits), till the dump's IWP
+			uint32_t at = 0, moves = 0;
+			cpu_write(6 * 4, (iwp_end & 0xc0000000) | (list0 & 0x3fffffff));
+			cpu_write(0x000c, 0x21);
+			uint64_t next = clocks + 200 + fn() % 2800;
+			while ((at != room || t->busy) && clocks - c0 < 60000000ull)
+			{
+				if (at != room && clocks >= next)
+				{
+					at = std::min(room, at + 4 * (1 + fn() % feed));
+					cpu_write(6 * 4, (iwp_end & 0xc0000000) | ((list0 + at) & 0x3fffffff));
+					moves++;
+					next = clocks + 200 + fn() % 2800;
+				}
+				else
+					clock1();
+			}
+			printf("k %d: fed in %u moves of IWP over %u bytes\n", k, moves, room);
+		}
+		else if (getenv("TE_POLL"))
+		{
+			// as IMSA's own driver goes on (it reads only the read pointer, 0x1c, between its lists): the next list's
+			// registers are written the moment the read pointer equals the write pointer, whatever the engine is still doing
+			// (the read pointer's last value is the next dump's: a list that an instruction pauses, as IMSA's clearing list, ends
+			// before the write pointer)
+			const uint32_t irp_end = be32(nte, 7 * 4);
+			cpu_write(0x000c, 0x21);
+			t->a = 0x1c >> 2;
+			do clock1(); while (((t->rd ^ irp_end) & 0x3fffffff) != 0 && clocks - c0 < 60000000ull);
+			printf("  k %d: the read pointer reached its end (%08x, the write pointer %08x) at %llu clocks, busy %d\n", k, irp_end, iwp_end, (unsigned long long)(clocks - c0), int(t->busy));
+			if (atoi(getenv("TE_POLL")) == 2)
+			{
+				// (2: only measure: how long the engine stays busy after that, and its memory's and the Z memory's queues)
+				uint64_t c2 = clocks;
+				while (t->busy && clocks - c0 < 60000000ull) clock1();
+				uint64_t c3 = clocks;
+				while (!rq.empty()) clock1();
+#ifdef Z_SDRAM
+				while (!t->z_idle) clock1();
+#endif
+				printf("  k %d: busy for %llu clocks more, memory idle %llu after that\n", k, (unsigned long long)(c3 - c2), (unsigned long long)(clocks - c3));
+			}
+		}
+		else
+		{
+			cpu_write(0x000c, 0x21);
+			while (t->busy && clocks - c0 < 60000000ull) clock1();
+		}
+		if (t->busy && !getenv("TE_POLL")) { printf("k %d: still busy at %llu clocks\n", k, (unsigned long long)(clocks - c0)); 
 #ifdef TE_PROF
 		{ auto *r = t->rootp;
 			printf("  st %d m_owned %d c_req %d lb_rd %d lb_wait %d f_want %d f_ok %d rq %d m_rd %d m_we %d\n", int(r->m2_te__DOT__st), int(r->m2_te__DOT__m_owned), int(r->m2_te__DOT__c_req), int(r->m2_te__DOT__lb_rd), int(r->m2_te__DOT__lb_wait), int(r->m2_te__DOT__f_want), int(r->m2_te__DOT__f_ok), int(rq.size()), int(t->m_rd), int(t->m_we));
@@ -753,6 +910,12 @@ int main(int argc, char **argv)
 			printf("\n");
 			cx_clk = cx_ctl = cx_emit_run = cx_emit_str = cx_nosrc = 0; cx_bits.clear();
 		}
+		if (unc_loads)
+		{
+			printf("  uncompressed loads: %llu, %llu words checked, %llu wrong\n", (unsigned long long)unc_loads, (unsigned long long)unc_words,
+				(unsigned long long)unc_bad);
+			unc_loads = unc_words = unc_bad = 0;
+		}
 		printf("  register writes:");
 		for (auto &kv : regw_n) printf(" %05x:%llu", kv.first, (unsigned long long)kv.second);
 		printf("\n");
@@ -762,9 +925,9 @@ int main(int argc, char **argv)
 		printf("\n");
 		regh_n.clear(); regh_w.clear();
 #endif
-		while (!rq.empty()) clock1();
+		while (!rq.empty() && !getenv("TE_POLL")) clock1();
 #ifdef Z_SDRAM
-		while (!t->z_idle) clock1();
+		while (!t->z_idle && !getenv("TE_POLL")) clock1();
 		printf("  Z: %llu lines read, %llu written; SDRAM timing errors %llu\n", (unsigned long long)zreads / 16, (unsigned long long)zwrites / 16, (unsigned long long)zerrs);
 		if (getenv("TE_ZCMP"))
 		{
@@ -808,6 +971,9 @@ int main(int argc, char **argv)
 				{
 					nbad++;
 					pbad[i >> 16]++;
+					// (TE_DIFFS=file: every byte off, with the list's number: to see whether they are single pixels or pieces)
+					static FILE *fdf = getenv("TE_DIFFS") ? fopen(getenv("TE_DIFFS"), "w") : nullptr;
+					if (fdf) fprintf(fdf, "%d %08x %02x %02x %02x\n", k, RAM_BASE + i, ram[i], next[i], before[i]);
 					if (verbose && shown < 30)
 					{
 						shown++;

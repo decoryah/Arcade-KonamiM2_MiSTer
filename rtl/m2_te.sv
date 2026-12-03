@@ -8,7 +8,8 @@
 //                 with the iterated colour
 //   destination   source and Z through write-back caches (te_cache), the blend, the discards, the writes; a list that stops flushes them
 //
-// Only the texture loads that the games' lists use: MMDMA, PIPLOAD, and compressed TEXLOAD (Battle Tryst's). No uncompressed TEXLOAD. A value that a span's
+// The texture loads: MMDMA, PIPLOAD, compressed TEXLOAD (TE_COMPRESSED: Battle Tryst's and the console's), uncompressed TEXLOAD (TE_UNCOMPRESSED,
+// with TE_COMPRESSED: the console's; it uses the compressed load's reader and packer). A value that a span's
 // first pixel has made negative goes to the texture sums as if 0, where MAME's are unsigned.
 `default_nettype none
 
@@ -102,6 +103,26 @@ module m2_te (
 	output logic        sd_dq_oe,
 	input  logic [15:0] sd_dq_i,
 `endif
+`ifdef TE_WATCH
+	// (a debug build's: what the engine was doing when the OS reset it. The OS's TE driver resets it (TEMasterMode's RSET, bit 0)
+	// after its one-second timeout and after an instruction the TE doesn't have. w_n counts the writes that set the bit (InitTE
+	// makes two a reset); w_first / w_last are the state at the first and the latest of them that found the engine not idle:
+	// {st[6:0], l_end, l_mid, l_ret, start_p, run_stop, w_on, p_any, gc_icntl[5:0], vf_i[3:0], rcnt[7:0], gc_ist[15:0],
+	//  2'b00, gc_irp[29:0], 2'b00, gc_iwp[29:0], vn[15:0]} = 128 bits)
+	output logic [15:0] w_n,
+	output logic [127:0] w_first,
+	output logic [127:0] w_last,
+	// (and what the list control did in the period that ended at the last w_tick, a pulse the debug unit gives, once a second say:
+	// w2 = {the longest run of clocks an IO was open (from STRT / RSTRT to its stop's interrupt) [31:0],
+	//       the longest the TE was suspended between instructions, I_STOP with l_end, an IO open [31:0],
+	//       the longest it was suspended inside one, I_WAIT [31:0],
+	//       the longest it was in any other state with an IO open (drawing, or stuck) [31:0], and the state that run ended in [6:0], 1'b0,
+	//       clocks stopped with an IO open and no interrupt raised for it (I_STOP, not l_end: must be 0) [23:0],
+	//       instructions it doesn't have (ist bit 13) [7:0], list ends (bit 10: suspends and stops) [15:0], stops' interrupts (bit 9) [15:0]}
+	//  = 200 bits. Each count stops at its largest value)
+	input  logic        w_tick,
+	output logic [199:0] w2,
+`endif
 
 	output logic        busy
 );
@@ -113,9 +134,14 @@ module m2_te (
 `else
 	localparam bit TXCOMP = 1'b0;       // without TE_COMPRESSED a compressed TEXLOAD isn't decoded, as before there was a decoder
 `endif
+`ifdef TE_UNCOMPRESSED
+	localparam bit TXUNC = TXCOMP;      // uncompressed TEXLOADs (the console's: IronBlood, IMSA), on the compressed load's reader and packer
+`else
+	localparam bit TXUNC = 1'b0;        // (no title on the arcade boards uses one: their textures come by MMDMA)
+`endif
 
 	typedef enum logic [6:0] {
-		I_STOP, I_FLUSH, I_FETCH, I_REGS, I_REGW, I_AFTER, T_LOAD, T_MM,
+		I_STOP, I_WAIT, I_FLUSH, I_FETCH, I_REGS, I_REGW, I_AFTER, T_LOAD, T_MM,
 		V_NEXT, V_FIELD, V_DONE,
 		S_SORT, S_AR, S_FD, S_FDE, S_DIV0, S_DIV1, S_DIV2, S_XYS, S_FC,
 		S_ATTR, S_Q1, S_Q2, S_Q3, S_Q4, S_OP, S_FX1, S_JOB,
@@ -123,7 +149,7 @@ module m2_te (
 		P_RUN
 	} st_t;
 	st_t         st;
-	assign busy = st != I_STOP;
+	assign busy = st != I_STOP;         // (also while it waits for IWP inside an instruction: I_WAIT)
 
 	// ---- the registers --------------------------------------------------------------------------------------------------
 	logic [31:0] gc_master, gc_idata, gc_ddata, gc_dcntl, gc_iwp, gc_irp, gc_ien, gc_ist;
@@ -146,16 +172,23 @@ module m2_te (
 		endcase
 	endfunction
 
-	logic        ls_we;                 // the list's register write (a CPU's in the same clock is lost: it doesn't write while a list runs)
+	// The list's register write. A CPU's write in the same clock goes first and the list's waits a clock (ls_hold: the state
+	// machine stands still for it). The CPU does write while a list runs: a low-latency title moves IWP all through a frame, and
+	// such a write used to be lost when it met a register word of the list: the TE then stopped short at the old IWP, for the
+	// rest of the frame if it was the frame's last (IronBlood's missing pieces and, with the IO open till the stop, its pauses)
+	logic        ls_we;
 	logic [15:2] ls_a;
 	logic [31:0] ls_d;
+	wire         ls_hold = ls_we && we;
 	wire         r_we = ls_we || we;
-	wire  [15:2] r_a = ls_we ? ls_a : a;
-	wire  [31:0] r_d = ls_we ? ls_d : wd;
+	wire  [15:2] r_a = we ? a : ls_a;
+	wire  [31:0] r_d = we ? wd : ls_d;
 	wire  [2:0]  r_unit = r_a[15:13];
 	wire  [1:0]  r_mode = r_a[12:11];
 	wire  [8:0]  r_reg = r_a[10:2];
 	wire  [31:0] ic_new = md(32'h0, r_d, r_mode);
+	wire  [31:0] mm_new = md(gc_master, r_d, r_mode);
+	logic        irp_early;             // at the list's end, with pixels still on their way or the caches not yet written back
 
 	always_comb
 	begin
@@ -167,8 +200,13 @@ module m2_te (
 				9'd3: rd = 32'(gc_icntl);
 				9'd4: rd = gc_ddata;
 				9'd5: rd = gc_dcntl;
-				9'd6: rd = gc_iwp;
-				9'd7: rd = gc_irp;
+				// (the instruction pointers read back as physical addresses, as MAME's: the OS adds the RAM base back, TEPaused())
+				9'd6: rd = {2'b00, gc_iwp[29:0]};
+				// (IRP reads one word short while the engine is busy, and its end only once the list's pixels are out and the caches
+				// written back: a program that waits for IRP to reach a list's end and then writes the registers itself, as IMSA does
+				// between its clearing, scene and shadow lists, would else change the destination under lines still in the color
+				// cache, and those meant for the Z buffer went to memory. A chip has no cache to write back)
+				9'd7: rd = {2'b00, irp_early ? gc_irp[29:0] - 30'd4 : gc_irp[29:0]};
 				9'd8: rd = gc_ien;
 				9'd9: rd = gc_ist;
 				default: ;
@@ -215,6 +253,8 @@ module m2_te (
 	assign pu = pe && !t_hold;
 	// The Z buffer's apart from RAM: nothing but this engine looks at one (the CPUs store only past its end), so memory needn't hear of it.
 	// A list clearing it draws in its place through the colour cache: what that has for there goes to the Z buffer instead of to memory
+	// (TE_ZMIRROR, the console build: to the Z buffer and to memory. IMSA shows the Z buffer's memory as a picture: its wipe from the
+	// menus into a race draws every other frame there, with the Z base left where it was, and the VDU reads memory)
 	logic        cc_sink, sink_wait;
 	wire         cc_sinks = db_dbase == db_zbase && 15'(cm_a[27:13] - db_zbase[27:13]) < 15'(`Z_BLOCKS);
 	logic [15:0] z_q;
@@ -227,11 +267,12 @@ module m2_te (
 	logic [24:5] zl_ra, zl_wa, zc_wa, zk_ln;
 	logic        zk_hit;
 	logic [255:0] zl_rdata, zl_wdata, zc_wd;
-	logic [31:0] zl_wbe;
+	logic [31:0] zl_wbe, zc_wbe;
+	logic        z_nrd;
 	te_zc #(.IB(`Z_CACHE_IB)) zc (.clk, .rst, .r_n(z_rn), .r_na(z_ra_full[24:1]), .r_adv(pu), .q(z_q), .r_stall(zr_stall),
 		.w_n(z_wn), .w_na(z_wa[24:1]), .w_adv(pe), .wd(z_wd), .w_stall(zw_stall), .fwd(z_fwd), .more(z_more), .more2(z_more2), .nr_v(z_nv), .nr_ln(z_naddr[24:5]), .flush(c_flush), .flushed(zc_flushed),
-		.l_rd(zl_rd), .l_ra(zl_ra), .l_rbusy(zl_rbusy), .l_ready(zl_ready), .l_rdata(zl_rdata),
-		.l_we(zc_we), .l_wa(zc_wa), .l_wdata(zc_wd), .l_wfull(zl_wfull), .k_ln(zk_ln), .k_hit(zk_hit), .k_c(zk_c));
+		.nrd(z_nrd), .l_rd(zl_rd), .l_ra(zl_ra), .l_rbusy(zl_rbusy), .l_ready(zl_ready), .l_rdata(zl_rdata),
+		.l_we(zc_we), .l_wa(zc_wa), .l_wdata(zc_wd), .l_wbe(zc_wbe), .l_wfull(zl_wfull), .k_ln(zk_ln), .k_hit(zk_hit), .k_c(zk_c));
 
 	// The fast clear: a line a clearing list fills with one value (all of a Z buffer but its edges) isn't written. A bit says so, in a map of the
 	// 32 K lines from the Z base, and the Z cache takes such a line as that value without reading the SDRAM. A line written to the SDRAM clears its
@@ -244,7 +285,13 @@ module m2_te (
 	wire  [19:0] zk_d = zk_ln - db_zbase[24:5];
 	te_ram #(.W(1), .AW(15)) zk_z (.clk, .we(zk_we), .wa(zk_wa), .wd(zk_wd), .re(1'b1), .ra(zk_d[14:0]), .rd(zk_q));
 	always_ff @(posedge clk) zk_inq <= zk_d[19:15] == 5'd0;
+`ifdef TE_NO_FASTCLEAR
+	// (an experiment's build: no line is ever left to the map, every cleared line goes to the SDRAM; to tell on a board whether a
+	// fault comes from the fast clear)
+	assign zk_hit = 1'b0;
+`else
 	assign zk_hit = zk_q && zk_inq && !zk_walk;
+`endif
 
 	// a clearing list's line, the colour cache's four words of it: its bit looked at, then the bit set, or the line to the queue when the Z
 	// cache isn't putting one there
@@ -261,8 +308,13 @@ module m2_te (
 		sk_one = sk_be == 32'hffffffff;
 		for (int i = 1; i < 16; i++) if (sk_d[16 * i +: 16] != sk_d[15:0]) sk_one = 1'b0;
 	end
+`ifdef TE_NO_FASTCLEAR
+	wire         sk_fast = 1'b0;
+	wire         sk_old = 1'b0;
+`else
 	wire         sk_fast = sk_one && sk_in && !zk_walk && (!zk_cv || sk_d[15:0] == zk_c);
 	wire         sk_old = zk_sq && sk_in && !zk_walk;  // (the line's the value: what isn't written here is that)
+`endif
 	logic [255:0] sk_m;
 	always_comb for (int i = 0; i < 32; i++) sk_m[8 * i +: 8] = sk_be[i] ? sk_d[8 * i +: 8] : i[0] ? zk_c[15:8] : zk_c[7:0];
 	wire         sk_go = sk_full && !sk_look && !zc_we && (sk_fast || !zl_wfull);
@@ -302,7 +354,7 @@ module m2_te (
 	assign zl_we = zc_we || (sk_go && !sk_fast);
 	assign zl_wa = zc_we ? zc_wa : sk_a;
 	assign zl_wdata = zc_we ? zc_wd : sk_old ? sk_m : sk_d;
-	assign zl_wbe = zc_we || sk_old ? 32'hffffffff : sk_be;
+	assign zl_wbe = zc_we ? zc_wbe : sk_old ? 32'hffffffff : sk_be;
 	m2_zmem zmem (.clk, .rst, .clk_mem, .rd_late(sd_late), .ready(sd_ready),
 		.l_rd(zl_rd), .l_ra(zl_ra), .l_rbusy(zl_rbusy), .l_ready(zl_ready), .l_rdata(zl_rdata),
 		.l_we(zl_we), .l_wa(zl_wa), .l_wdata(zl_wdata), .l_wbe(zl_wbe), .l_wfull(zl_wfull), .idle(z_idle),
@@ -340,7 +392,6 @@ module m2_te (
 		else if (!c_req) m_owned <= 1'b0;
 
 	// the list's two lines, one for each value of address bit 5: while the engine's busy with what it has read and no pixel wants memory, the next line comes in
-	logic [63:0] lb [0:7];
 	logic [31:5] lb_tag [0:1];
 	logic [31:5] lb_a, f_nx;
 	logic [1:0]  lb_ok;
@@ -349,7 +400,7 @@ module m2_te (
 	logic [31:0] mm_src;
 	logic [27:0] mm_n;
 	// a compressed load (BDA spec 6.8.8.1, as MAME's M2 driver has it): source bits, MSB first, in cx_acc's low cx_n bits; texels out, packed
-	// MSB first into whole words, in cx_out's low cx_on bits. One control byte or one texel a clock.
+	// MSB first into whole words, in cx_out's low cx_on bits. A control byte a clock; texels two a clock (a run's, and a string's of colours alone), as the chip (FZ-35S, tehw).
 	logic        mm_cmp;
 	logic [63:0] cx_acc, cx_out;
 	logic [6:0]  cx_n, cx_on;
@@ -360,14 +411,31 @@ module m2_te (
 	logic [3:0]  cx_ab;
 	logic [6:0]  cx_cnt;
 	logic [31:0] cx_cnst, cx_val;
-	logic        cx_pe;                 // a texel for the packer, the clock after it's decoded (cx_pv)
+	logic        cx_pe;                 // a texel for the packer, two clocks after it's decoded (cx_pv)
 	logic [1:0]  cx_fs;                 // the texel's field to read next: its ssb, alpha, then colour (a clock each, the first two if it has them)
 	logic        cx_tssb;               // (what's been read of it)
 	logic [14:0] cx_talpha;
 	logic [31:0] cx_pv;
-	logic [5:0]  cx_pr;                 // how many of it: a run's texels go as many a clock as fit in 32 bits (of 1, 2, 4, 8 bits; else up to five)
-	logic        cx_pp;                 // or two or four of a string's, all in cx_pv
+	logic        cx_p2;                 // two texels in it: a string's two, or a run's one twice
+	logic        cx_e, cx_r2;           // the clock before: a texel (cx_v1) or two (cx_r2: cx_v2 the second)
+	logic [31:0] cx_v1, cx_v2;
 	logic signed [29:0] cx_left;
+	// an uncompressed load (BDA spec 6.8.2.8; TXTLDWIDTH, here tm_uvmax: the destination row's bits in 31:16, the source rows' stride in
+	// bits in 15:0; the rows in tm_count; the first source bit TxtLdSrcBase and TXTLDCNTL 2:0): each row's bits from whole source words,
+	// read from the word that holds its first bit (the bits before it dropped), up to 32 bits a clock through cx_acc, cx_k1 and the packer.
+	// The destination's a whole word. The last word's bits after the load's end are those of the source word that holds the load's last
+	// bit, at the same places (as the FZ-35S, tehw v8 page 3c); the word after it is kept
+	logic        mm_unc;
+	logic [27:0] ux_rows;               // rows to come after this one
+	logic [15:0] ux_rem;                // this row's bits still to take
+	logic [34:0] ux_sb;                 // the next row's first source bit (byte address, bit)
+	logic [4:0]  ux_drop;               // bits before the row's first, in the first word read for it
+	logic        ux_dp;                 // (that word not yet in)
+	logic        ux_seek;               // the next row's source isn't where this one ended: the reader starts again at ux_sb
+	logic        ux_end;                // the load's last bit taken
+	logic [31:0] ux_aw;                 // the source word (MSB first) that holds the load's last bit
+	logic [5:0]  cx_k1, cx_k2;          // an uncompressed piece's bits (1 to 32), with cx_v1 and with cx_pv
+	wire  [6:0]  ux_k = ux_rem >= 16'd32 ? 7'd32 : 7'(ux_rem[5:0]);
 	logic [3:0]  vf_i;
 	logic [4:0]  v_fl;                  // shaded, textured, perspective, new, replace
 	wire         f_shad = v_fl[0], f_text = v_fl[1], f_prsp = v_fl[2], f_new = v_fl[3], f_rm = v_fl[4];
@@ -376,7 +444,9 @@ module m2_te (
 	wire         f_ok = lb_ok[f_a[5]] && lb_tag[f_a[5]] == f_a[31:5];
 	wire         f_want = st == I_FETCH || st == I_REGS || (st == V_FIELD && vf_i != 4'd9 && v_have);
 	wire         pf_st = (st >= V_NEXT && st <= E_START) || st == I_FETCH || st == I_REGS || st == I_REGW;
-	wire  [63:0] f_w64 = lb[f_a[5:3]];
+	// (the lines' eight words: in the logic's small memory, read in the clock of the address, not 512 flip-flops)
+	wire  [63:0] f_w64;
+	te_mlab #(.W(64), .AW(3)) lb (.clk, .we(!rst && lb_wait && m_ready), .wa({lb_a[5], lb_n}), .wd(m_dout), .ra(f_a[5:3]), .rd(f_w64));
 	wire  [31:0] f_raw = f_a[2] ? f_w64[63:32] : f_w64[31:0];
 	wire  [31:0] f_w = {f_raw[7:0], f_raw[15:8], f_raw[23:16], f_raw[31:24]};
 
@@ -393,9 +463,12 @@ module m2_te (
 	always_ff @(posedge clk) if (ms_more != (!ms_left[28] && ms_left != 29'd0)) $display("TE ms_more wrong");
 `endif
 	wire         ms_have = ms_wpd != ms_rp;
-	wire         ms_take = st == T_MM && mm_n != 28'd0 && ms_have && (!mm_cmp || cx_n <= 7'd32);
+	wire         ms_take = st == T_MM && mm_n != 28'd0 && ms_have && (!(mm_cmp || mm_unc) || (cx_n <= 7'd32 && !(mm_unc && (ux_seek || ux_end))));
+	// (ux_seek and ux_end count in an uncompressed load only. A build without TE_UNCOMPRESSED never clears them, and Quartus then
+	// starts them at 1: tested bare here, ux_seek kept every compressed load from taking a word, the list never ended and Battle
+	// Tryst hung at its select screen)
 	// (a whole word in one clock, when source and place are in step and it's the texture memory)
-	wire         ms_two = ms_skip == 2'd0 && !mm_pip && !mm_cmp && mm_src[2:0] == 3'd0 && !mm_dst[2] && mm_n >= 28'd8;
+	wire         ms_two = ms_skip == 2'd0 && !mm_pip && !mm_cmp && !mm_unc && mm_src[2:0] == 3'd0 && !mm_dst[2] && mm_n >= 28'd8;
 	wire         ms_pop = ms_take && (ms_skip != 2'd0 || mm_src[2] || ms_two);
 	wire [4:0]   ms_rn = ms_rp + 5'(ms_pop);
 	logic [63:0] ms_q;
@@ -412,7 +485,7 @@ module m2_te (
 	logic        ms_arm;
 	logic [31:0] ms_prev;
 	logic [31:0] ms_w;
-	wire         cx_word = ms_take && ms_skip == 2'd0 && !ms_arm && mm_cmp;      // a word for the decoder this clock
+	wire         cx_word = ms_take && ms_skip == 2'd0 && !ms_arm && (mm_cmp || mm_unc);      // a word for the decoder this clock
 	always_comb
 		case (mm_src[1:0])
 			2'd1: ms_w = {ms_raw[7:0], ms_prev[31:8]};
@@ -449,7 +522,6 @@ module m2_te (
 			if (lb_rd && !m_busy) begin lb_rd <= 1'b0; lb_wait <= 1'b1; lb_n <= 2'd0; lb_tag[lb_a[5]] <= lb_a; end
 			if (lb_wait && m_ready)
 			begin
-				lb[{lb_a[5], lb_n}] <= m_dout;
 				lb_n <= lb_n + 2'd1;
 				if (lb_n == 2'd3) begin lb_wait <= 1'b0; if (!lb_dead && !lb_inv) lb_ok[lb_a[5]] <= 1'b1; end
 			end
@@ -578,8 +650,35 @@ module m2_te (
 	logic        fd_run;
 	wire  [25:0] fd_m = {2'b01, fa_aria[22:0], 1'b0} >> 1;
 	wire         fd_ge = fd_r >= fd_m;
+	// (it runs on beside the rest of the set-up, and its float goes into the memory in a clock no one else writes it: fd_pend
+	// till then. S_JOB reads it first in its third round)
+	logic        fd_pend;
+	logic [31:0] fd_res;
+	always_comb
+	begin
+		logic [7:0] e;
+		logic [24:0] mt;
+		if (fd_q[26])
+		begin
+			e = 8'd254 - fa_aria[30:23];
+			mt = 25'h0800000;
+		end
+		else
+		begin
+			e = 8'd253 - fa_aria[30:23];
+			mt = {1'b0, fd_q[25:2]} + 25'(fd_q[1] && (fd_q[2] || fd_q[0] || fd_r != 26'd0));
+			if (mt[24]) begin e = e + 8'd1; mt = 25'h0800000; end
+		end
+		fd_res = {fa_aria[31], e, mt[22:0]};
+	end
+	// (fc0-5 are converted during the divides, fc_run; fc6, xstepl, in S_XYS)
+	logic        fc_run;
+	wire  [31:0] fc_f = itof(30'(fc_c));
 
-	// an attribute
+	// an attribute. The scan runs by itself from S_AR on, beside the divides, S_XYS and fc0-6 (it uses none of theirs: the
+	// vertices' memory, the float-to-fixed path, at_*), and S_ATTR waits for it: SC_ATTR with at_i 7 is done
+	localparam logic [2:0] SC_ATTR = 3'd0, SC_Q1 = 3'd1, SC_Q2 = 3'd2, SC_Q3 = 3'd3, SC_Q4 = 3'd4, SC_OP = 3'd5, SC_FX1 = 3'd6, SC_IDLE = 3'd7;
+	logic [2:0]  sc;
 	logic [2:0]  at_i;
 	logic [31:0] q1f, q2f, q3f;
 	function automatic logic [3:0] af(input logic [2:0] i);
@@ -708,6 +807,30 @@ module m2_te (
 		if (v > 27'sh07fffff) return 27'sh07fffff;
 		return v;
 	endfunction
+	// 1/w down the edge is 1.23 (Bulldog ASIC Specification, table 6.6.1); the span takes its low 23 bits (0.23, table 6.7.1): W 1.5
+	// draws as 0.5, W 1 as 0 (FZ-35S, tehw v7)
+	function automatic val_t clamp24(input val_t v);
+		if (v < 0) return '0;
+		if (v > 27'sh0ffffff) return 27'sh0ffffff;
+		return v;
+	endfunction
+	function automatic val_t clampe(input int i, input val_t v);
+		return i < 4 ? clamp19(v) : i == A_W ? clamp24(v) : clamp23(v);
+	endfunction
+	// x + y, or x - y: one adder (y's bits inverted and the 1 coming in below the lowest bit)
+	function automatic val_t addsub(input val_t as_x, input val_t as_y, input logic sub);
+		logic [27:0] t;
+		t = {as_x, 1'b1} + {as_y ^ {27{sub}}, sub};
+		return val_t'(t[27:1]);
+	endfunction
+	// the edge's values step on one adder each: NX_A1 adds the slope, NX_A2 the step along the span (taken off going right to left);
+	// in NX_DONE it gives a line's start its first pixel's values (e_v - ddx, where that's used: right to left; 1/w without the edge's
+	// integer bit, as the start takes it)
+	val_t        ev_sum [0:6];
+	always_comb
+		for (int i = 0; i < 7; i++)
+			ev_sum[i] = addsub(i == A_W && nx == NX_DONE ? val_t'({4'b0000, e_v[i][22:0]}) : e_v[i], nx == NX_A1 ? slope[i] : ddx[i],
+				nx == NX_A1 ? 1'b0 : !wk_lr);
 
 	wire         ins_long = wk_lr ? cf_long <= 0 : cf_long >= 0;
 	wire         ins_short = wk_lr ? cf_short <= 0 : cf_short >= 0;
@@ -730,6 +853,11 @@ module m2_te (
 	wire         winclipdis = (db_user[8] && win_in) || (db_user[7] && !win_in);
 	wire         zon = !m_dzbuf && db_user[10];
 `ifdef Z_SDRAM
+	// The Z test's answer can't depend on the value read when DBZCNTL's three pairs (greater, equal, less) are alike, as in Mercury's screen
+	// clear (CLT_ClearFrameBuffer: 0x3f, or 0x2a for Z only): the Z cache then needn't read the SDRAM for those pixels' lines (te_zc, nrd).
+	// (A list's register writes wait till no pixel is in the pipeline, so this holds from a pixel's Z read to its answer)
+	wire         zconst = db_zctl[1:0] == db_zctl[3:2] && db_zctl[3:2] == db_zctl[5:4];
+	assign       z_nrd = zconst && zon;
 	// (the Z address the next span starts at, once the walker has it, while this span's drawn: so the Z cache fetches its line)
 	wire signed [13:0] z_npx = (omit_right && !wk_lr) ? xs - 14'sd1 : xs;
 	wire signed [27:0] z_noff = row_zn + 28'(15'($signed(db_zoff[27:16])) + 15'(z_npx));
@@ -745,15 +873,10 @@ module m2_te (
 	wire  [31:0] d_addr = db_dbase + (db_dctl[0] ? {2'(d_off[27] ? 2'b11 : 2'b00), d_off, 2'b00} : {3'(d_off[27] ? 3'b111 : 3'b000), d_off, 1'b0});
 	wire  [31:0] s_addr = db_sbase + (db_sctl[0] ? {2'(s_off[27] ? 2'b11 : 2'b00), s_off, 2'b00} : {3'(s_off[27] ? 3'b111 : 3'b000), s_off, 1'b0});
 
-	logic [22:0] w16_s;
-	always_comb
-		case (wk_wr)
-			2'd0: w16_s = s_v[A_W][22:0];
-			2'd1: w16_s = 23'(s_v[A_W][22:0] >> 3);
-			2'd2: w16_s = 23'(s_v[A_W][22:0] >> 6);
-			default: w16_s = 23'(s_v[A_W][22:0] >> 9);
-		endcase
-	wire [15:0]  w16 = w16_s[22:7];
+	// The Z a pixel stores, as an FZ-35S does (serialhw RESULTS_01.md section 1: zmap 4,032 / 4,032): the
+	// triangle's 1/w range r in the top two bits, then the top 14 bits of the 0.23 1/w as the set-up shifted it for that range (0 / 3 / 6 / 9
+	// bits left, Bulldog ASIC Specification 1.1 table 6.9.5), never shifted back; 1/w's integer bits are gone. W = 0 stores c000, W = 1 0000.
+	wire [15:0]  w16 = {wk_wr, s_v[A_W][22:9]};
 
 	// Pixels the frame buffer clip or a window clipping what's outside it would throw away aren't walked: in a row outside them, or past their
 	// far side, the span ends (past the far side after one such pixel, so the last kept one still has its neighbor for the minify step);
@@ -771,15 +894,28 @@ module m2_te (
 	wire signed [13:0] k_to = wk_lr ? (k_lo < pxe ? k_lo : pxe) : (k_hi - 14'sd1 > pxe ? k_hi - 14'sd1 : pxe);
 	logic        k_prev;                // the last pixel walked in this span was outside them
 	wire         v0_try = w_on && px != pxe && pu && !(serial && p_any);
-	wire         k_end = v0_try && (k_yout || (k_prev && k_after));
-	wire         k_jump = v0_try && wk_still && k_before && !k_end;
+	// (A mip-mapped triangle is walked whole, as the chip walks every triangle: its vertical step comes from U and V at one pixel of each
+	// line, which a clip may hide.)
+`ifdef TE_MIPMAP
+	wire         vl_mip = tm_addr[13] && !m_dtext && tm_addr[3:0] != 4'd0;
+`else
+	wire         vl_mip = 1'b0;
+`endif
+	wire         k_end = v0_try && !vl_mip && (k_yout || (k_prev && k_after));
+	wire         k_jump = v0_try && !vl_mip && wk_still && k_before && !k_end;
 	wire         v0_go = v0_try && !k_end && !k_jump;
 	wire         v0_ok = v0_go && !(fbclipdis || winclipdis || zclipdis);
 	// The list that clears the Z buffer, drawing into the Z buffer itself, wanting nothing but its one colour in 16 bits: where four pixels make a word of memory, they go as one. Only
 	// there: on the board other flat triangles drawn this way lost pixels at the picture's lower left, which the bench doesn't show
 	logic        tri_flat, tri_still, v1_four;   // the colour the same over the triangle; every value (colour, U, V, W)
 	// (a window that clips what's outside it, as Battle Tryst's clear has, takes four only where all four are inside it)
-	wire         f4_on = wk_flat && db_dbase == db_zbase && !db_dctl[0] && db_user[10:8] == 3'd0 && db_user[6:5] == 2'd0 && !dith_on && db_user[3:0] == 4'hf && db_discard[2:0] == 3'd0 && !t_look && db_dbase[2:1] == 2'd0 && row_d[1:0] == 2'd0;
+	// Dithering may be on when the color going into the dither is 0 in all three channels (f4_zero). The dither adds -8 to 7 and clamps at
+	// 0, and only the top 5 bits are written, so every channel written is still 0, as without dithering. Battle Tryst's clear asks for dithering
+	// (DitherEn), and lost this path when the blender began to dither as the FZ-35S does. With no blend and no texture that color
+	// is the iterated one (TxtTABCntl c_oSel 0) or 0 (c_oSel 1, the texture's, or 3); the blend's (2) is left out.
+	wire         f4_zero = tm_tab[10:9] == 2'd1 || tm_tab[10:9] == 2'd3
+		|| (tm_tab[10:9] == 2'd0 && !m_dshade && s_v[A_R][18:11] == 8'd0 && s_v[A_G][18:11] == 8'd0 && s_v[A_B][18:11] == 8'd0);
+	wire         f4_on = wk_flat && db_dbase == db_zbase && !db_dctl[0] && db_user[10:8] == 3'd0 && db_user[6:5] == 2'd0 && (!dith_on || f4_zero) && db_user[3:0] == 4'hf && db_discard[2:0] == 3'd0 && !t_look && db_dbase[2:1] == 2'd0 && row_d[1:0] == 2'd0;
 	wire         win4 = !db_user[7] || ($signed({px[13:2], 2'b00}) >= $signed({3'b000, db_xwin[26:16]}) && $signed(px[13:2]) < $signed({3'b000, db_xwin[10:2]}));
 	wire         v0_four = f4_on && win4 && px[1:0] == (wk_lr ? 2'd0 : 2'd3) && px[13:2] != pxe[13:2] && $signed(px[13:2]) < $signed({3'b000, db_fbclip[26:18]});
 	assign       z_rn = v0_ok && zon && !zclip;
@@ -881,11 +1017,39 @@ module m2_te (
 	// The filter: the magnify one, or with more than a texel between this pixel and the next, the minify one (the BDA spec's; MAME 0.289 only ever
 	// read the magnify filter). The level of detail: log2 of that step in texels, no more than LODMAX (the M2 emulator's lod_calc); a level's
 	// size is LOD 0's halved for each (UVMAX's doubling and UVMASK's halving both make it so), u and v in its texels are LOD 0's shifted down.
-	logic        t_min;
+	// The field by region (FZ-35S, qtrihw v2 pages 15-18; Bulldog ASIC Specification 6.8.3.4.4-5, table 6.8.11):
+	// magnified (a step under one texel) the mag field; a step of one texel or more the min field, or with levels above this one (LOD <
+	// LODMAX) the inter field alone (t_inr). One texel exactly is not magnified (qtrihw v2: LODMAX 0 b0 200 / 002, LODMAX 3 page 18).
+	// A field's bit 1 samples bilinear, its bit 0 blends two levels (t_lin; a magnified pixel by the step's fraction).
+	logic        t_min, t_inr;
 	logic [1:0]  t_lod;
 	// (a pixel with no next one in its span keeps the last pixel's step, which can be another texture's: no more than this one's LODMAX)
 	wire  [1:0]  t_lodc = t_lod > lodmax ? lodmax : t_lod;
-	wire         t_bil = t_min ? tm_addr[11] : tm_addr[5];
+	wire  [2:0]  t_fld = t_inr ? tm_addr[9:7] : t_min ? tm_addr[12:10] : tm_addr[6:4];
+	wire         t_bil = t_fld[1];
+`ifdef TE_MIPMAP
+	// Two levels blended by blend = (RO >> LOD) - 1 in six bits. Here for point-sampled levels (the linear filter): the pixel takes two
+	// clocks, its level's texel then the next level's. A bilinear one (quasi-trilinear) is drawn without the blend so far. (t_bl is 0
+	// past the coarsest level: no blend there.)
+	logic [5:0]  t_bl;
+	wire         t_lin = t_fld[0] && lodmax != 2'd0 && t_bl != 6'd0 && !t_bil;
+`ifdef TE_QTRI
+	// Quasi-trilinear (a field 3 with a blend): a bilinear sample at the nearer level (the finer while w < 32), rounded to 8 bits, blended
+	// with the floor texel of the other level (FZ-35S, qtrihw v2: 14,538 / 14,538 values; Bulldog ASIC Specification
+	// table 6.8.2, 6.8.6.4.4's feedback path). The bilinear stage does both, as the chip's does: four texels in two clocks, the other
+	// level's texel the fourth clock (tk 3; tk 2 asks for nothing that's used), the bilinear result fed back into the stage's U inputs as
+	// a linear blend's finer or coarser operand (bk_fb, bk_sw). Four clocks a pixel (the chip: three, BDA table 6.8.2's 0.33 a tick).
+	wire         t_qt = t_fld[0] && t_bil && lodmax != 2'd0 && t_bl != 6'd0;
+	wire         t_nf = !t_bl[5];       // (the nearer level is the finer)
+`else
+	wire         t_qt = 1'b0;
+`endif
+`else
+	assign       t_inr = 1'b0;
+	wire  [5:0]  t_bl = 6'd0;
+	wire         t_lin = 1'b0;
+	wire         t_qt = 1'b0;
+`endif
 	wire         t_look = tm_addr[13] && !m_dtext;
 	wire         blen = db_user[6] && !m_dblend;
 	wire         sren = db_user[5] && blen;
@@ -911,24 +1075,79 @@ module m2_te (
 
 	// the walker's pixel
 	logic        v1_v, v2_v, v3_v, v4_v, v5_v, v6_v, v7_v, v8_v, v9_v;
+	logic        vx_v;                  // (TE_MIPMAP: the stage between v8 and v9)
 	logic [9:1]  wk;                    // these stages hold a pixel the walker stepped to, kept or not: in a row, the next pixel along the span
 	logic [9:1]  wf;                    // and it's its span's first: a stall as a span starts leaves no gap between it and the last span's, and
 	                                    // that span may be two rows up, past a row with none (a thin triangle's), so a row's low bit can't tell
-	logic        w_first;               // (the walker's next pixel is its span's first)
-	logic [13:0] t0_u, t0_v, t1_u, t1_v;
-	wire  [14:0] t_du = {1'b0, t0_u} - {1'b0, t1_u}, t_dv = {1'b0, t0_v} - {1'b0, t1_v};
+	logic        wk_first;              // (the walker's next pixel is its span's first; not TE_WATCH's w_first)
+	// The level and weight (and min or mag) by the chip's rule (FZ-35S, qtrihw v5 section 5, v6
+	// section 3: 22,400 / 22,400 values on v5, every pixel of v6's FRAC, KNEE, SLIV and TALL sets): U and V cut to 1/16 texel; the pixels in
+	// pairs from the span's first pixel in walk order, both taking the pair's D = max(|dU|, |dV|); a lone last pixel the previous pair's D,
+	// a one-pixel span D 0 (BDA 6.8.3.4.1: the last texel takes the LOD of the one before it). wp: the pixel is its
+	// pair's second (k_par: the walker's, from the span's first pixel; a jump keeps the count).
+	logic        k_par;
+	logic [9:1]  wp;
+	logic [14:0] pd;                    // the last pair's D (1/16 texel)
+	logic [15:0] t0_u, t0_v, t1_u, t1_v;    // 10.6 (the texels are looked up with 10.4)
+	wire  [14:0] t_du = {1'b0, t0_u[15:2]} - {1'b0, t1_u[15:2]}, t_dv = {1'b0, t0_v[15:2]} - {1'b0, t1_v[15:2]};
+`ifdef TE_MIPMAP
+	// The vertical step of a mip-mapped triangle, as the chip has it (Bulldog ASIC Specifications Rev 1.1, 6.8.3.4.2 and 6.7.6.2; measured on
+	// an FZ-35S, miptest v2): a line latches U and V at X = (xs + xe) >> 1 of the edge walker's values; the next line
+	// compares at the pixel with that X, and the larger difference is RO_Y from the pixel pair holding it on (pairs from the line's first
+	// pixel: the chip draws two a tick). Before it the old RO_Y stays; a triangle starts with 0. The level comes from the larger of RO_Y
+	// and the step to the next pixel, in 1/64 texel (the M2 emulator's walk_edges and walk_span).
+	logic        vl_cv, vl_any, vl_tri;
+	logic signed [13:0] vl_cx, vl_xc;   // the X this line compares at (the last line's latch), the X it latches at
+	wire  signed [13:0] vl_pn = wk_lr ? px + 14'sd1 : px - 14'sd1;
+	wire         v0_lat = px == vl_xc;
+	wire         v0_c0 = vl_cv && px == vl_cx;                  // the pixel itself
+	wire         v0_c1 = vl_cv && !k_par && vl_pn == vl_cx;     // its pair's first, a pixel ahead of it
+	logic [9:1]  wl, wc0, wc1, wt;      // (beside wk: latch here, compare here, compare with the next pixel's, the triangle's first)
+	logic [13:0] ro_cu, ro_cv, ro_pu, ro_pv;    // U and V latched on this line, on the last (1/16 texel: each cut before the subtract,
+	logic [14:0] ro_y;                          // FZ35S_v5 clause 5); RO_Y
+	function automatic logic [14:0] adif(input logic [13:0] a, input logic [13:0] b);
+		return a > b ? 15'(a - b) : 15'(b - a);
+	endfunction
+	// Over three clocks, with a stage more than a build without mip-maps has (t2, between t1 and the texels' T):
+	//   the pixel at t0: its U, V latched, or their distance from the last line's latch kept (rs_n, then rs_x);
+	//   at t1, the next pixel at t0: the step between them kept (h_x);
+	//   at t2, the next at t1: RO_Y, D, the level and the blend, from those (a pair's second pixel: its first's pair D, pd).
+	logic [15:0] ts2_u, ts2_v;          // (the stage called t2 above; t2_v is another stage's)
+	logic [14:0] rs_n, rs_x, h_x;
+	logic        h_xv;
+	wire  [13:0] m_pu = wf[7] ? ro_cu : ro_pu, m_pv = wf[7] ? ro_cv : ro_pv;
+	wire  [14:0] m_su = adif(t0_u[15:2], m_pu), m_sv = adif(t0_v[15:2], m_pv);
+	wire  [14:0] m_hu = adif(t0_u[15:2], t1_u[15:2]), m_hv2 = adif(t0_v[15:2], t1_v[15:2]);
+	wire  [14:0] m_pd = !wp[9] && h_xv ? h_x : wf[9] ? 15'd0 : pd;
+	wire         m_c1 = wc1[9] && wk[8] && !wf[8];
+	wire  [14:0] m_roy = wc0[9] ? rs_x : m_c1 ? rs_n : wt[9] ? 15'd0 : ro_y;
+	wire  [14:0] m_ro = m_pd > m_roy ? m_pd : m_roy;   // D = max(pair D, RO_Y); LOD = log2 D - 4, at most 3
+	wire  [1:0]  m_lod = m_ro[14:7] != 8'd0 ? 2'd3 : m_ro[6] ? 2'd2 : m_ro[5] ? 2'd1 : 2'd0;
+`endif
 	logic        v1_zc;
 	logic [15:0] v1_w16;
+	logic [22:0] v1_wd;                 // (its decoded value, zdec)
 	logic [27:0] v1_z, v1_d, v1_s;
 	logic [31:0] v1_c;
 	logic [3:0]  v1_dx;
 
-	// Z's answer. (MAME's comparison: its names for the bits are the other way round)
+	// Z's answer, on the decoded values, not the words (FZ-35S, serialhw RESULTS_01.md section 1: zcmp, 48 / 48
+	// discriminating pairs): a word's 14 bits shifted right by 3r, here kept as 23 bits (shifted left by 9 - 3r). (MAME's comparison: its
+	// names for the bits are the other way round)
+	function automatic logic [22:0] zdec(input logic [15:0] z);
+		case (z[15:14])
+			2'd0: return {z[13:0], 9'd0};
+			2'd1: return {3'd0, z[13:0], 6'd0};
+			2'd2: return {6'd0, z[13:0], 3'd0};
+			default: return {9'd0, z[13:0]};
+		endcase
+	endfunction
+	wire  [22:0] zq_d = zdec(z_q);
 	logic        zp, zb;
 	always_comb
 		if (!v1_zc) begin zp = 1'b1; zb = 1'b0; end
-		else if (v1_w16 > z_q) begin zp = db_zctl[0]; zb = db_zctl[1]; end
-		else if (v1_w16 == z_q) begin zp = db_zctl[2]; zb = db_zctl[3]; end
+		else if (v1_wd > zq_d) begin zp = db_zctl[0]; zb = db_zctl[1]; end
+		else if (v1_wd == zq_d) begin zp = db_zctl[2]; zb = db_zctl[3]; end
 		else begin zp = db_zctl[4]; zb = db_zctl[5]; end
 	wire         v1_ok = v1_v && (zp || zb);
 
@@ -947,6 +1166,7 @@ module m2_te (
 			v1_zc <= zon && !zclip;
 			v1_four <= v0_four;
 			v1_w16 <= w16;
+			v1_wd <= zdec(w16);
 			v1_z <= z_addr[27:0]; v1_d <= d_addr[27:0]; v1_s <= s_addr[27:0];
 			v1_c <= {m_dshade ? 8'hff : s_v[A_R][18:11], m_dshade ? 8'hff : s_v[A_G][18:11], m_dshade ? 8'hff : s_v[A_B][18:11], m_dshade ? 8'hff : s_v[A_A][18:11]};
 			v1_dx <= {y[1:0], px[1:0]};
@@ -962,25 +1182,76 @@ module m2_te (
 			w_inv <= w_z3 ? 21'd0 : 21'((30'(w_fg3) * 30'(w_m2)) >> 8);
 			u_r <= 37'(u_c[4]) * 37'(w_inv);
 			v_r <= 37'(v_c[4]) * 37'(w_inv);
-			t0_u <= persp_off ? u_c[5][13:0] : u_sh[42:29];
-			t0_v <= persp_off ? v_c[5][13:0] : v_sh[42:29];
+`ifdef TE_MIPMAP
+			t0_u <= persp_off ? u_c[5] : u_sh[42:27];
+			t0_v <= persp_off ? v_c[5] : v_sh[42:27];
+`else
+			t0_u <= {persp_off ? u_c[5][13:0] : u_sh[42:29], 2'b00};
+			t0_v <= {persp_off ? v_c[5][13:0] : v_sh[42:29], 2'b00};
+`endif
 			t1_u <= t0_u; t1_v <= t0_v;
-			tu <= t1_u; tv <= t1_v;
-			// the texel step to the next pixel; a span's last pixel has none, so keeps the one before's
-			if (wk[8] && wk[7] && !wf[7])
+`ifdef TE_MIPMAP
+			ts2_u <= t1_u; ts2_v <= t1_v;
+			tu <= ts2_u[15:2]; tv <= ts2_v[15:2];
+			wl <= {wl[8:1], v0_go && v0_lat};
+			wp <= {wp[8:1], k_par};
+			wc0 <= {wc0[8:1], v0_go && v0_c0};
+			wc1 <= {wc1[8:1], v0_go && v0_c1};
+			wt <= {wt[8:1], v0_go && vl_tri};
+			// the pixel at t0
+			if (wk[7])
 			begin
-				logic [14:0] au, av, tstep;    // (15 bits: the step's magnitude, -16384's too)
+				if (wf[7]) begin ro_pu <= ro_cu; ro_pv <= ro_cv; end
+				if (wl[7]) begin ro_cu <= t0_u[15:2]; ro_cv <= t0_v[15:2]; end
+			end
+			rs_n <= m_su > m_sv ? m_su : m_sv;
+			rs_x <= rs_n;
+			// the pixel at t1 and the next one (a texture without levels: the step as a build without mip-maps has it)
+			h_x <= m_hu > m_hv2 ? m_hu : m_hv2;
+			h_xv <= wk[8] && wk[7] && !wf[7];
+			// the pixel at t2 (every pixel: RO_Y can change at any). Without levels (LODMAX 0) min or mag from the pair's D alone (FZ-35S,
+			// qtrihw v3 page 27; the M2 emulator's lod_calc). The weight w = ((4 D >> LOD) - 64) & 0x3E, five bits (FZ35S_v5 clause 8).
+			if (wk[9])
+			begin
+				ro_y <= m_roy;
+				pd <= m_pd;
+				t_min <= (lodmax != 2'd0 ? m_ro : m_pd) >= 15'd16;
+				t_inr <= lodmax != 2'd0 && m_ro >= 15'd16 && m_lod < lodmax;
+				t_lod <= m_lod;
+				// Past the coarsest level with the min field 1 (bit 0 set, point) the chip still blends: level LODMAX toward level (LODMAX + 1)
+				// mod 4, read through that level's own base register at its own coordinates (the second texel of a linear pixel, p_lod wrapping),
+				// by w = ((4 D >> LODMAX) - 64) & 0x3E, the low bits only, so it wraps past the next power of two (FZ-35S, qtrihw
+				// v7 section 3, v8 parts B and C: LODMAX 1, 2, 3). (Min 3, bilinear there, is not measured: drawn as before, no blend.)
+				t_bl <= m_lod < lodmax ? 6'({m_ro, 2'b00} >> m_lod) & 6'h3e
+					: lodmax != 2'd0 && tm_addr[11:10] == 2'b01 ? 6'({m_ro, 2'b00} >> lodmax) & 6'h3e : 6'd0;
+			end
+`else
+			tu <= t1_u[15:2]; tv <= t1_v[15:2];
+			// min or mag from the pixel pair's step (the pixel at t1, its pair's second at t0; a pair's second, a lone last pixel: the pair's D
+			// kept in pd; a one-pixel span 0)
+			wp <= {wp[8:1], k_par};
+			if (wk[8])
+			begin
+				logic [14:0] au, av, tstep, d;    // (15 bits: the step's magnitude, -16384's too)
 				au = t_du[14] ? 15'(-t_du) : t_du;
 				av = t_dv[14] ? 15'(-t_dv) : t_dv;
 				tstep = au > av ? au : av;
-				t_min <= tstep > 15'd16;
-				t_lod <= tstep[14:7] != 8'd0 ? (lodmax > 2'd2 ? 2'd3 : lodmax) : tstep[6] ? (lodmax > 2'd1 ? 2'd2 : lodmax) : tstep[5] && lodmax != 2'd0 ? 2'd1 : 2'd0;
+				d = !wp[8] && wk[7] && !wf[7] ? tstep : wf[8] ? 15'd0 : pd;
+				pd <= d;
+				t_min <= d >= 15'd16;
 			end
+			t_lod <= 2'd0;
+`endif
 			wk <= {wk[8:1], v0_go};
-			wf <= {wf[8:1], v0_go && w_first};
+			wf <= {wf[8:1], v0_go && wk_first};
 
+`ifdef TE_MIPMAP
+			u_c[0] <= persp_off ? 16'(uw_in >> (np_sh - 5'd2)) : u_nv[22:7];
+			v_c[0] <= persp_off ? 16'(vw_in >> (np_sh - 5'd2)) : v_nv[22:7];
+`else
 			u_c[0] <= persp_off ? 16'(uw_in >> np_sh) : u_nv[22:7];
 			v_c[0] <= persp_off ? 16'(vw_in >> np_sh) : v_nv[22:7];
+`endif
 			us_c[0] <= u_ns; vs_c[0] <= v_ns; ws_c[0] <= w_lz;
 			for (int i = 1; i < 6; i++)
 			begin
@@ -991,23 +1262,43 @@ module m2_te (
 
 	// ---- texels: four asked for in T, a stage a clock from there -----------------------------------------------------------
 	logic        tk_i;
+`ifdef TE_QTRI
+	logic [1:0]  tk;                    // (the pixel's clock at T: 0, 1, a quasi-trilinear one's 2, 3)
+	assign       tk_i = tk == 2'd1;
+	wire         tk_last = t_qt ? tk == 2'd3 : tk[0];
+	wire  [1:0]  t_lvn = t_lodc + 2'(t_qt && !t_nf), t_lvo = t_lodc + 2'(t_qt && t_nf);   // (a quasi-trilinear pixel's nearer, other level)
+`else
+	wire         tk_last = tk_i;
+	wire  [1:0]  t_lvn = t_lodc;
+`endif
 	// (a sample with no fractions, or a point sample, is its one texel: much of what's drawn is copied, one to one)
-	wire  [13:0] tu_l = tu >> t_lodc, tv_l = tv >> t_lodc;   // (for the fractions)
-	wire         t_one = !t_bil || (tu_l[3:0] == 4'd0 && tv_l[3:0] == 4'd0);
-	assign       t_hold = v9_v && t_look && !t_one && !tk_i;
+	wire  [13:0] tu_l = tu >> t_lvn, tv_l = tv >> t_lvn;   // (for the fractions)
+	wire         t_one = !t_lin && !t_qt && (!t_bil || (tu_l[3:0] == 4'd0 && tv_l[3:0] == 4'd0));
+`ifdef TE_QTRI
+	wire  [1:0]  p_lod = t_qt ? (tk[1] ? t_lvo : t_lvn) : t_lodc + 2'(t_lin && tk_i);
+`else
+	wire  [1:0]  p_lod = t_lodc + 2'(t_lin && tk_i);    // (the level of this clock's texels: a blended pixel's second is the next level's)
+`endif
+	assign       t_hold = v9_v && t_look && !t_one && !tk_last;
 	logic        a1_o, a2_o, a3_o, a4_o, a5_o, d0_o, d1_o, d2_o, e1_o, e2_o, e3_o;
 	logic        a1_v, a2_v, a3_v, a4_v, a5_v, d0_v, d1_v, d2_v;
 	logic        a1_e, a2_e, a3_e, a4_e, a5_e, d0_e, d1_e, d2_e;    // the pixel's last, or a pixel without any
-	logic [7:0]  a1_f, a2_f, a3_f, a4_f, a5_f, d0_f, d1_f, d2_f;    // its fractions
+`ifdef TE_QTRI
+	logic        a1_l, a2_l, a3_l, a4_l, a5_l, d0_l, d1_l, d2_l;    // the four texels' registers load (a quasi-trilinear pixel: twice)
+	logic [13:0] a1_f, a2_f, a3_f, a4_f, a5_f, d0_f, d1_f, d2_f;    // fed back, swapped; two levels' blend; U's fraction; the weight of 64
+`else
+	wire         d2_l = d2_e && !d2_o;
+	logic [11:0] a1_f, a2_f, a3_f, a4_f, a5_f, d0_f, d1_f, d2_f;    // two levels' blend; U's fraction; the second pair's weight of 64
+`endif
 	logic [9:0]  a2_v0;
 	logic [20:0] a3_vo;
 	logic [1:0]  a2_lod, a3_lod;
 	logic [23:0] a4_base;               // the level's place in TRAM, beside a4_off
-	wire  [13:0] t_st = 14'h10 << t_lodc;    // the next texel, in LOD 0's
+	wire  [13:0] t_st = 14'h10 << t_lvn;     // the next texel, in LOD 0's
 	wire  [13:0] ku = tu + t_st;
-	wire  [13:0] kv = tv + (tk_i ? t_st : 14'h0);
-	wire  [9:0]  k_u0 = (tu[13:4] & umask) >> t_lodc, k_u1 = (ku[13:4] & umask) >> t_lodc, k_v0 = (kv[13:4] & vmask) >> t_lodc;
-	wire  [10:0] uw_l = (11'(umax) + 11'd1) >> t_lodc, vw_l = (11'(vmax) + 11'd1) >> t_lodc;   // the level's size
+	wire  [13:0] kv = tv + (tk_i && !t_lin ? t_st : 14'h0);
+	wire  [9:0]  k_u0 = (tu[13:4] & umask) >> p_lod, k_u1 = (ku[13:4] & umask) >> p_lod, k_v0 = (kv[13:4] & vmask) >> p_lod;
+	wire  [10:0] uw_l = (11'(umax) + 11'd1) >> p_lod, vw_l = (11'(vmax) + 11'd1) >> p_lod;   // the level's size
 	wire  [10:0] uw_a2 = (11'(umax) + 11'd1) >> a2_lod;
 	wire  [9:0]  umax_l = 10'(uw_l - 11'd1), vmax_l = 10'(vw_l - 11'd1);
 	logic [32:0] d3_a, d3_b;
@@ -1019,15 +1310,24 @@ module m2_te (
 	// the first two, then all four for the channels to work through while the next pixel's arrive
 	logic [32:0] tx [0:1];
 	logic [32:0] bk [0:3];              // s a r g b
-	logic [3:0]  bk_uf, bk_vf;
+	logic [3:0]  bk_uf;
+	logic [6:0]  bk_wv;                 // (V's fraction times 4, or the blend of two levels)
+	logic        bk_lin;
+`ifdef TE_QTRI
+	logic        bk_fb, bk_sw;          // (the bilinear result fed back; it is the coarser operand)
+`endif
 
 	always_ff @(posedge clk)
 		if (pe)
 		begin
 			// (each valid is a clock behind the data it's named beside)
-			a1_f <= t_bil ? {tu_l[3:0], tv_l[3:0]} : 8'h00;
+`ifdef TE_QTRI
+			a1_f <= t_qt && tk[1] ? {1'b1, !t_nf, 1'b0, 4'h0, 1'b0, t_bl} : t_lin ? {3'b001, 4'h0, 1'b0, t_bl} : t_bil ? {3'b000, tu_l[3:0], 1'b0, tv_l[3:0], 2'b00} : 14'h0;
+`else
+			a1_f <= t_lin ? {1'b1, 4'h0, 1'b0, t_bl} : t_bil ? {1'b0, tu_l[3:0], 1'b0, tv_l[3:0], 2'b00} : 12'h000;
+`endif
 			a2_v0 <= k_v0 < vmax_l ? k_v0 : vmax_l;
-			a2_lod <= t_lodc;
+			a2_lod <= p_lod;
 			a2_f <= a1_f;
 			a3_vo <= 21'(a2_v0) * 21'(uw_a2);
 			a3_lod <= a2_lod;
@@ -1038,28 +1338,54 @@ module m2_te (
 			d0_f <= a5_f;
 			d1_f <= d0_f;
 			d2_f <= d1_f;
-			if (d2_v && !d2_e) begin tx[0] <= d3_a; tx[1] <= d3_b; end
-			if (d2_e && !d2_o)
+			if (d2_v && !d2_l) begin tx[0] <= d3_a; tx[1] <= d3_b; end
+			if (d2_l)
 			begin
-				bk[0] <= tx[0]; bk[1] <= tx[1]; bk[2] <= d3_a; bk[3] <= d3_b;
-				bk_uf <= d2_f[7:4];
-				bk_vf <= d2_f[3:0];
+				// (a quasi-trilinear pixel's second load keeps bk[0], the bilinear's floor texel: its SsB)
+`ifdef TE_QTRI
+				if (!d2_f[13]) bk[0] <= tx[0];
+				bk_fb <= d2_f[13]; bk_sw <= d2_f[12];
+`else
+				bk[0] <= tx[0];
+`endif
+				bk[1] <= tx[1]; bk[2] <= d3_a; bk[3] <= d3_b;
+				bk_lin <= d2_f[11];
+				bk_uf <= d2_f[10:7];
+				bk_wv <= d2_f[6:0];
 			end
 		end
 
 	// ---- bilinear: two channels a clock, r and g first; with a point sample the fractions are 0 ------------------------------
 	logic        bl_c;
-	wire  [7:0]  bl_0a = bl_c ? bk[0][7:0] : bk[0][23:16], bl_1a = bl_c ? bk[1][7:0] : bk[1][23:16], bl_2a = bl_c ? bk[2][7:0] : bk[2][23:16], bl_3a = bl_c ? bk[3][7:0] : bk[3][23:16];
-	wire  [7:0]  bl_0b = bl_c ? bk[0][31:24] : bk[0][15:8], bl_1b = bl_c ? bk[1][31:24] : bk[1][15:8], bl_2b = bl_c ? bk[2][31:24] : bk[2][15:8], bl_3b = bl_c ? bk[3][31:24] : bk[3][15:8];
+	logic [19:0] bl_oa, bl_ob;
+	wire  [7:0]  bk_0a = bl_c ? bk[0][7:0] : bk[0][23:16], bl_1a = bl_c ? bk[1][7:0] : bk[1][23:16], bk_2a = bl_c ? bk[2][7:0] : bk[2][23:16], bl_3a = bl_c ? bk[3][7:0] : bk[3][23:16];
+	wire  [7:0]  bk_0b = bl_c ? bk[0][31:24] : bk[0][15:8], bl_1b = bl_c ? bk[1][31:24] : bk[1][15:8], bk_2b = bl_c ? bk[2][31:24] : bk[2][15:8], bl_3b = bl_c ? bk[3][31:24] : bk[3][15:8];
+`ifdef TE_QTRI
+	// (fed back: the bilinear result of the pixel's first pass, as it leaves the V stage, r g then b a, beside the other level's texel)
+	wire  [7:0]  bl_fa = bl_oa[17:10], bl_fb = bl_ob[17:10];
+	wire  [7:0]  bl_0a = bk_fb ? (bk_sw ? bk_2a : bl_fa) : bk_0a, bl_2a = bk_fb ? (bk_sw ? bl_fa : bk_2a) : bk_2a;
+	wire  [7:0]  bl_0b = bk_fb ? (bk_sw ? bk_2b : bl_fb) : bk_0b, bl_2b = bk_fb ? (bk_sw ? bl_fb : bk_2b) : bk_2b;
+`else
+	wire  [7:0]  bl_0a = bk_0a, bl_2a = bk_2a, bl_0b = bk_0b, bl_2b = bk_2b;
+`endif
 	wire  [4:0]  bl_uf = {1'b0, bk_uf};
 	logic [12:0] bl_la, bl_ua, bl_lb, bl_ub;
-	logic [3:0]  bl_vf;
-	logic [17:0] bl_oa, bl_ob;
+	logic [6:0]  bl_wv;
+	// (the second weight: of 64 with mip-maps, a level blend's six bits; without them V's fraction of 16 as it always was)
+	// The bilinear sum rounds once, at the end: (sum of T wu wv + 128) >> 8, 4-bit U and V fractions (FZ-35S, qtrihw
+	// v2: 9,692 / 9,692 values in U, 2,528 / 2,528 in V, 2,444 / 2,444 with both; Bulldog ASIC Specification 6.8.6.4.3, figure 6.8.25's
+	// RND8). bl_rnd is half the output's last bit (with mip-maps the sum is 4 times the 16-weight one). A level blend, through the same
+	// adders with U's fraction 0, rounds too: 16 (A (64 - w) + B w) + 0x200 = 16 (A (64 - w) + B w + 32), so (A (64 - w) + B w + 32) >> 6,
+	// 64 - w in both of the spec's branches (6.8.6.4.2; FZ-35S, qtrihw v2: 36,864 values, the swapped branch 11,648 / 11,648).
+`ifdef TE_MIPMAP
+	localparam int BL_S = 10;
+	wire  [19:0] bl_rnd = 20'h200;
+`else
+	localparam int BL_S = 8;
+	wire  [3:0]  bl_vf = bl_wv[5:2];
+	wire  [17:0] bl_rnd = 18'h80;
+`endif
 	logic [7:0]  bx_r, bx_g;
-	// (the same sum on all-or-nothing bits: it comes to at least 1024 from 5/256ths)
-	wire  [4:0]  bs_l = (bk[0][32] ? 5'd16 - bl_uf : 5'd0) + (bk[1][32] ? bl_uf : 5'd0);
-	wire  [4:0]  bs_u = (bk[2][32] ? 5'd16 - bl_uf : 5'd0) + (bk[3][32] ? bl_uf : 5'd0);
-	wire  [8:0]  bs_o = 9'(bs_l) * (9'd16 - 9'(bk_vf)) + 9'(bs_u) * 9'(bk_vf);
 	logic [2:0]  ts_c;
 	// a one-texel sample's way round all that, the same number of clocks; whichever pixels are near it, it's between what they use
 	logic [2:0]  one_ra;
@@ -1069,17 +1395,24 @@ module m2_te (
 	always_ff @(posedge clk)
 		if (pe)
 		begin
-			bl_c <= d2_e && !d2_o ? 1'b0 : !bl_c;
+			bl_c <= d2_l ? 1'b0 : !bl_c;
 			bl_la <= 13'(bl_0a) * (13'd16 - 13'(bl_uf)) + 13'(bl_1a) * 13'(bl_uf);
 			bl_ua <= 13'(bl_2a) * (13'd16 - 13'(bl_uf)) + 13'(bl_3a) * 13'(bl_uf);
 			bl_lb <= 13'(bl_0b) * (13'd16 - 13'(bl_uf)) + 13'(bl_1b) * 13'(bl_uf);
 			bl_ub <= 13'(bl_2b) * (13'd16 - 13'(bl_uf)) + 13'(bl_3b) * 13'(bl_uf);
-			bl_vf <= bk_vf;
-			bl_oa <= e3_o ? {2'b00, one_q[7:0], 8'h0} : 18'(bl_la) * (18'd16 - 18'(bl_vf)) + 18'(bl_ua) * 18'(bl_vf);
-			bl_ob <= e3_o ? {2'b00, one_q[31:24], 8'h0} : 18'(bl_lb) * (18'd16 - 18'(bl_vf)) + 18'(bl_ub) * 18'(bl_vf);
-			bx_r <= e3_o ? one_q[23:16] : bl_oa[15:8];
-			bx_g <= e3_o ? one_q[15:8] : bl_ob[15:8];
-			ts_c <= {ts_c[1:0], bs_o >= 9'd5};
+			bl_wv <= bk_wv;
+`ifdef TE_MIPMAP
+			bl_oa <= e3_o ? {2'b00, one_q[7:0], 10'h0} : 20'(bl_la) * (20'd64 - 20'(bl_wv)) + 20'(bl_ua) * 20'(bl_wv) + bl_rnd;
+			bl_ob <= e3_o ? {2'b00, one_q[31:24], 10'h0} : 20'(bl_lb) * (20'd64 - 20'(bl_wv)) + 20'(bl_ub) * 20'(bl_wv) + bl_rnd;
+`else
+			bl_oa <= 20'(e3_o ? {2'b00, one_q[7:0], 8'h0} : 18'(18'(bl_la) * (18'd16 - 18'(bl_vf)) + 18'(bl_ua) * 18'(bl_vf) + bl_rnd));
+			bl_ob <= 20'(e3_o ? {2'b00, one_q[31:24], 8'h0} : 18'(18'(bl_lb) * (18'd16 - 18'(bl_vf)) + 18'(bl_ub) * 18'(bl_vf) + bl_rnd));
+`endif
+			bx_r <= e3_o ? one_q[23:16] : bl_oa[BL_S +: 8];
+			bx_g <= e3_o ? one_q[15:8] : bl_ob[BL_S +: 8];
+			// (the SsB isn't filtered: a bilinear sample's is the floor(u, v) texel's, bk[0], as a point sample's is (FZ-35S,
+			// bdahw v3: a 16x16 box under a 16x magnify, n 256); two levels: the nearer one's bit)
+			ts_c <= {ts_c[1:0], bk_lin ? (bk_wv[5] ? bk[2][32] : bk[0][32]) : bk[0][32]};
 			if (e3_o) ts_c[2] <= one_q[32];
 			one_ra <= one_ra + 3'd1;
 		end
@@ -1100,9 +1433,9 @@ module m2_te (
 `else
 	wire  [7:0]  rt = t_look ? bx_r : 8'h0;
 	wire  [7:0]  gt = t_look ? bx_g : 8'h0;
-	wire  [7:0]  bt = t_look ? bl_oa[15:8] : 8'h0;
+	wire  [7:0]  bt = t_look ? bl_oa[BL_S +: 8] : 8'h0;
 `endif
-	wire  [7:0]  at = t_look ? bl_ob[15:8] : 8'h0;
+	wire  [7:0]  at = t_look ? bl_ob[BL_S +: 8] : 8'h0;
 	wire         ts = t_look && ts_c[2];
 
 	// ---- the texture blend: T1, T2 ------------------------------------------------------------------------------------------
@@ -1136,13 +1469,16 @@ module m2_te (
 	assign tb_t = tsel(tm_tab[8:6], {ri, gi, bi}, ai, {rt, gt, bt}, at, tcst[23:0], tcst_a);
 	wire  [7:0]  ta_a = asel(tm_tab[12:11], ai, at, tcst_a), ta_b = asel(tm_tab[14:13], ai, at, tcst_a);
 	wire         t_mul = tm_tab[17];
-	// lerp: ((255 - t) * a >> 8) + (t * b >> 8), t 255 b, t 0 a. Multiply: a * b >> 8, either 255 the other
+	// lerp: ((255 - t) * a + t * b) >> 8, one adder array (FZ-35S, bdahw v3: a ff b 01 t 81 reads 7e, not
+	// two truncations' 7d), t 255 b, t 0 a; the sum is at most 255 * 255, so 16 bits hold it. Multiply: a * b >> 8, either 255 the other
 	logic [15:0] tp1_r, tp1_g, tp1_b, tp1_a, tp2_r, tp2_g, tp2_b;
 	logic [23:0] tq_a, tq_b, tq_t;
 	logic [7:0]  tq_aa, tq_ab;
 	function automatic logic [7:0] tbl(input logic mul, input logic [7:0] x, input logic [7:0] z, input logic [7:0] t, input logic [15:0] p1, input logic [15:0] p2);
+		logic [15:0] s;
+		s = p1 + p2;
 		if (mul) return z == 8'd255 ? x : x == 8'd255 ? z : p2[15:8];
-		return t == 8'd255 ? z : t == 8'd0 ? x : p1[15:8] + p2[15:8];
+		return t == 8'd255 ? z : t == 8'd0 ? x : s[15:8];
 	endfunction
 	wire  [7:0]  tbl_r = tbl(t_mul, tq_a[23:16], tq_b[23:16], tq_t[23:16], tp1_r, tp2_r);
 	wire  [7:0]  tbl_g = tbl(t_mul, tq_a[15:8], tq_b[15:8], tq_t[15:8], tp1_g, tp2_g);
@@ -1333,18 +1669,26 @@ module m2_te (
 		|| db_sctl[0] != db_dctl[0])) || (sren && !db_dctl[0] && d_mask != 4'hf) || (blen && db_da[1:0] == 2'd3);
 
 	// valids
-	assign       p_any = v1_v || v2_v || v3_v || v4_v || v5_v || v6_v || v7_v || v8_v || v9_v || a1_e || a2_e || a3_e || a4_e || a5_e || d0_e || d1_e || d2_e
+	assign       p_any = v1_v || v2_v || v3_v || v4_v || v5_v || v6_v || v7_v || v8_v || vx_v || v9_v || a1_e || a2_e || a3_e || a4_e || a5_e || d0_e || d1_e || d2_e
 		|| e1_v || e2_v || e3_v || e4_v || t2_v || t3_v || t4_v || t5_v || t6_v || t7_v || t8_v;
 
 	always_ff @(posedge clk)
 		if (rst)
 		begin
 			v1_v <= 1'b0; v2_v <= 1'b0; v3_v <= 1'b0; v4_v <= 1'b0; v5_v <= 1'b0; v6_v <= 1'b0; v7_v <= 1'b0; v8_v <= 1'b0; v9_v <= 1'b0;
+			vx_v <= 1'b0;
 			a1_v <= 1'b0; a2_v <= 1'b0; a3_v <= 1'b0; a4_v <= 1'b0; a5_v <= 1'b0; d0_v <= 1'b0; d1_v <= 1'b0; d2_v <= 1'b0;
 			a1_e <= 1'b0; a2_e <= 1'b0; a3_e <= 1'b0; a4_e <= 1'b0; a5_e <= 1'b0; d0_e <= 1'b0; d1_e <= 1'b0; d2_e <= 1'b0;
+`ifdef TE_QTRI
+			a1_l <= 1'b0; a2_l <= 1'b0; a3_l <= 1'b0; a4_l <= 1'b0; a5_l <= 1'b0; d0_l <= 1'b0; d1_l <= 1'b0; d2_l <= 1'b0;
+`endif
 			e1_v <= 1'b0; e2_v <= 1'b0; e3_v <= 1'b0; e4_v <= 1'b0;
 			t2_v <= 1'b0; t3_v <= 1'b0; t4_v <= 1'b0; t5_v <= 1'b0; t6_v <= 1'b0; t7_v <= 1'b0; t8_v <= 1'b0;
+`ifdef TE_QTRI
+			tk <= 2'd0;
+`else
 			tk_i <= 1'b0;
+`endif
 			a1_o <= 1'b0; a2_o <= 1'b0; a3_o <= 1'b0; a4_o <= 1'b0; a5_o <= 1'b0; d0_o <= 1'b0; d1_o <= 1'b0; d2_o <= 1'b0;
 			e1_o <= 1'b0; e2_o <= 1'b0; e3_o <= 1'b0;
 			fw <= 5'd0; fa_r <= 5'd0; fb_r <= 5'd0; fc_r <= 5'd0;
@@ -1353,15 +1697,26 @@ module m2_te (
 		begin
 			if (pu)
 			begin
-				v1_v <= v0_ok; v2_v <= v1_ok; v3_v <= v2_v; v4_v <= v3_v; v5_v <= v4_v; v6_v <= v5_v; v7_v <= v6_v; v8_v <= v7_v; v9_v <= v8_v;
+				v1_v <= v0_ok; v2_v <= v1_ok; v3_v <= v2_v; v4_v <= v3_v; v5_v <= v4_v; v6_v <= v5_v; v7_v <= v6_v; v8_v <= v7_v;
+`ifdef TE_MIPMAP
+				vx_v <= v8_v; v9_v <= vx_v;
+`else
+				v9_v <= v8_v;
+`endif
 				if (f_push) fw <= fw + 5'd1;
 			end
 			if (pe)
 			begin
 				a1_v <= v9_v && t_look;
-				a1_e <= v9_v && (!t_look || t_one || tk_i);
+				a1_e <= v9_v && (!t_look || t_one || tk_last);
 				a1_o <= v9_v && t_look && t_one;
+`ifdef TE_QTRI
+				a1_l <= v9_v && (!t_look || (!t_one && (tk_last || (t_qt && tk == 2'd1))));   // (as d2_e && !d2_o, with the first load)
+				a2_l <= a1_l; a3_l <= a2_l; a4_l <= a3_l; a5_l <= a4_l; d0_l <= a5_l; d1_l <= d0_l; d2_l <= d1_l;
+				if (v9_v && t_look && !t_one) tk <= tk_last ? 2'd0 : tk + 2'd1;
+`else
 				if (v9_v && t_look && !t_one) tk_i <= !tk_i;
+`endif
 				a2_o <= a1_o; a3_o <= a2_o; a4_o <= a3_o; a5_o <= a4_o; d0_o <= a5_o; d1_o <= d0_o; d2_o <= d1_o;
 				e1_o <= d2_o; e2_o <= e1_o; e3_o <= e2_o;
 				a2_v <= a1_v; a3_v <= a2_v; a4_v <= a3_v; a5_v <= a4_v; d0_v <= a5_v; d1_v <= d0_v; d2_v <= d1_v;
@@ -1412,7 +1767,9 @@ module m2_te (
 			else if (db_sctl[0])
 			begin
 				sr <= c_q[23:16]; sg <= c_q[15:8]; sb <= c_q[7:0];
-				sa <= {c_q[30:24], db_sctl[1] && c_q[30]};
+				// (the 7-bit alpha's MSB is always copied to its LSB: SrcMSBRep has no effect at 32 bpp, FZ-35S,
+				// bdahw v3: source alpha 40 reads 81 either way)
+				sa <= {c_q[30:24], c_q[30]};
 				dsb_s <= c_q[31];
 			end
 			else
@@ -1476,6 +1833,84 @@ module m2_te (
 	logic [15:0] roffs;
 	logic [31:0] end_set, ist_set;
 	logic        run_stop, start_p;
+	// Low-latency lists (Mercury's, IMSA's): the TE is started on a list still being written and IWP moves on as it is. The TE takes
+	// the list word by word and waits wherever IRP has caught up with IWP, also inside an instruction (IRP then reads as IWP; a triangle
+	// is drawn once its vertices are in); a write of IWP past IRP goes on with the list. Such a wait is a suspend, not a stop: no
+	// immediate interrupt (Bulldog ASIC Specification 6.3.3; FZ-35S, tehw v6, v7). A stop is a pause
+	// by an instruction, STPL at IRP = IWP, STPI / STEP, or an instruction the TE doesn't have: those want STRT / RSTRT
+	logic        l_end;                 // suspended at the list's end between two instructions, IWP's write resumes it
+	logic        l_mid, l_ret;          // suspended inside an instruction (I_WAIT once the caches are flushed); it goes on in V_FIELD (1) or I_REGS
+	wire  [29:0] l_room = gc_iwp[29:0] - gc_irp[29:0];   // the list's bytes written beyond IRP
+	wire         l_wait = l_room == 30'd0;
+	// (not only at IWP: IMSA's clearing list ends at a pause instruction, and the caches took another 1,162 clocks in the bench)
+	assign       irp_early = st != I_STOP && st != I_WAIT;
+	wire         fl_done = st == I_FLUSH && !c_flush && c_fdone && z_fdone;   // the caches' flush ends in this clock
+`ifdef TE_WATCH
+	wire  [127:0] w_now = {7'(st), l_end, l_mid, l_ret, start_p, run_stop, w_on, p_any, gc_icntl, vf_i, rcnt, gc_ist[15:0],
+	                       2'b00, gc_irp[29:0], 2'b00, gc_iwp[29:0], vn};
+	wire  [31:0] w_mm = md(gc_master, r_d, r_mode);
+	wire         w_hit = r_we && r_unit == 3'd0 && r_reg == 9'd0 && w_mm[0] && !gc_master[0];
+	wire         w_act = st != I_STOP || l_end;      // (not idle: the resets at boot and between programs find it idle)
+	always_ff @(posedge clk)
+		if (rst) begin w_n <= 16'd0; w_first <= 128'd0; w_last <= 128'd0; end
+		else if (w_hit)
+		begin
+			if (w_n != 16'hffff) w_n <= w_n + 16'd1;
+			if (w_act && w_first == 128'd0) w_first <= w_now;
+			if (w_act) w_last <= w_now;
+		end
+
+	logic        w_open;
+	logic [31:0] wr_open, wr_susp, wr_wait, wr_busy;      // the runs going on
+	logic [31:0] wm_open, wm_susp, wm_wait, wm_busy;      // the period's longest
+	logic [6:0]  wm_st;
+	logic [23:0] wc_bad;
+	logic [7:0]  wc_ill;
+	logic [15:0] wc_end, wc_int;
+	wire         w_start = r_we && r_unit == 3'd0 && r_reg == 9'd3 && (ic_new[5] || ic_new[4]);
+	wire         w_susp = w_open && st == I_STOP && l_end;
+	wire         w_wait = st == I_WAIT;
+	wire         w_busy = w_open && st != I_STOP && st != I_WAIT;
+	function automatic logic [31:0] w_inc(input logic [31:0] v);
+		return v == 32'hffffffff ? v : v + 32'd1;
+	endfunction
+	always_ff @(posedge clk)
+		if (rst)
+		begin
+			w_open <= 1'b0; w2 <= 200'd0;
+			wr_open <= 32'd0; wr_susp <= 32'd0; wr_wait <= 32'd0; wr_busy <= 32'd0;
+			wm_open <= 32'd0; wm_susp <= 32'd0; wm_wait <= 32'd0; wm_busy <= 32'd0; wm_st <= 7'd0;
+			wc_bad <= 24'd0; wc_ill <= 8'd0; wc_end <= 16'd0; wc_int <= 16'd0;
+		end
+		else
+		begin
+			if (w_start) w_open <= 1'b1;
+			else if (ist_set[9]) w_open <= 1'b0;
+			wr_open <= w_open ? w_inc(wr_open) : 32'd0;
+			wr_susp <= w_susp ? w_inc(wr_susp) : 32'd0;
+			wr_wait <= w_wait ? w_inc(wr_wait) : 32'd0;
+			wr_busy <= w_busy ? w_inc(wr_busy) : 32'd0;
+			if (w_tick)
+			begin
+				w2 <= {wm_open, wm_susp, wm_wait, wm_busy, wm_st, 1'b0, wc_bad, wc_ill, wc_end, wc_int};
+				// (a run going on over the tick counts on into the next period)
+				wm_open <= wr_open; wm_susp <= wr_susp; wm_wait <= wr_wait; wm_busy <= wr_busy; wm_st <= 7'(st);
+				wc_bad <= 24'd0; wc_ill <= 8'd0; wc_end <= 16'd0; wc_int <= 16'd0;
+			end
+			else
+			begin
+				if (wr_open > wm_open) wm_open <= wr_open;
+				if (wr_susp > wm_susp) wm_susp <= wr_susp;
+				if (wr_wait > wm_wait) wm_wait <= wr_wait;
+				if (wr_busy > wm_busy) begin wm_busy <= wr_busy; wm_st <= 7'(st); end
+				if (w_open && !ist_set[9] && st == I_STOP && !l_end && wc_bad != 24'hffffff) wc_bad <= wc_bad + 24'd1;
+				if (ist_set[13] && wc_ill != 8'hff) wc_ill <= wc_ill + 8'd1;
+				if (ist_set[10] && wc_end != 16'hffff) wc_end <= wc_end + 16'd1;
+				if (ist_set[9] && wc_int != 16'hffff) wc_int <= wc_int + 16'd1;
+			end
+		end
+`endif
+	wire  [31:0] iwp_new = md(gc_iwp, r_d, r_mode);
 	logic [13:0] mm_dst;
 	logic        mm_pip;
 	wire  [31:0] dc_new = md(gc_dcntl, ls_d, ls_a[12:11]);
@@ -1483,7 +1918,7 @@ module m2_te (
 
 	always_ff @(posedge clk)
 	begin
-		ls_we <= 1'b0;
+		ls_we <= ls_hold;
 		ld_tram <= 1'b0;
 		ld_pip <= 1'b0;
 		vw_e <= 1'b0;
@@ -1507,30 +1942,58 @@ module m2_te (
 			st <= I_STOP;
 			gc_master <= 32'h0; gc_idata <= 32'h0; gc_ddata <= 32'h0; gc_dcntl <= 32'h0; gc_iwp <= 32'h0; gc_irp <= 32'h0; gc_ien <= 32'h0; gc_ist <= 32'h0;
 			gc_icntl <= 6'h0;
-			fd_run <= 1'b0; vf_v <= 1'b0; vm_v <= 4'd0; w_on <= 1'b0;
+			fd_run <= 1'b0; fd_pend <= 1'b0; fc_run <= 1'b0; sc <= SC_IDLE; vf_v <= 1'b0; vm_v <= 4'd0; w_on <= 1'b0;
 			es_cntl <= 3'd0; vcnt <= 2'd0; tsort <= 3'd0; run_stop <= 1'b0; start_p <= 1'b0; end_set <= 32'h0;
+			l_end <= 1'b0; l_mid <= 1'b0;
+			mm_unc <= 1'b0; ux_seek <= 1'b0; ux_end <= 1'b0;
 			db_super <= 32'h0; db_user <= 32'h0; db_discard <= 32'h0; tm_cntl <= 32'h0; tm_addr <= 32'h0;
 		end
 		else
 		begin
 			// ---- the state machine ----
+			if (!ls_hold)
 			case (st)
-				I_STOP: ;
+				// (suspended at the list's end: on with it as soon as IWP is past IRP, whenever it was written. Looked at every clock:
+				// a write of IWP in the very clock the flush ended used to be missed, and the list then sat until the next write,
+				// or for good after a frame's last one: the OS's one-second timeout)
+				I_STOP:
+					if (l_end && !l_wait)
+					begin
+						st <= I_FETCH; l_end <= 1'b0; w_on <= 1'b0;
+					end
 				I_FLUSH:
-					if (!c_flush && c_fdone && z_fdone)
+					if (fl_done)
 					begin
 						ist_set <= end_set;
 						end_set <= 32'h0;
 						lb_inv <= 1'b1;
 						run_stop <= 1'b0;
-						st <= start_p ? I_FETCH : I_STOP;
+						st <= start_p ? I_FETCH : l_mid ? I_WAIT : I_STOP;
 						start_p <= 1'b0;
+					end
+				// (inside an instruction, the caches flushed: on with it once IWP has moved)
+				I_WAIT:
+					if (!l_wait)
+					begin
+						l_mid <= 1'b0;
+						st <= l_ret ? V_FIELD : I_REGS;
 					end
 
 				// ---- the list ----
 				I_FETCH:
 					// (more vertices are set up while the last triangle's walked; anything else waits till its pixels are all out)
-					if (f_ok && f_w[31:28] == 4'h2 && f_w[27:24] == 4'h0)
+					if (l_wait)
+					begin
+						// nothing before IWP: the list is suspended there (stopped with STPL), as at its end
+						if (!w_on && !p_any)
+						begin
+							end_set <= end_set | 32'h00000400 | (32'(gc_icntl[0] && gc_icntl[2]) << 9);
+							l_end <= !gc_icntl[2];
+							c_flush <= 1'b1;
+							st <= I_FLUSH;
+						end
+					end
+					else if (f_ok && f_w[31:28] == 4'h2 && f_w[27:24] == 4'h0)
 					begin
 						gc_irp <= gc_irp + 32'd4;
 						vn <= f_w[15:0];
@@ -1553,7 +2016,19 @@ module m2_te (
 						end
 					end
 				I_REGS:
-					if (f_ok)
+					if (l_wait)
+					begin
+						// the register write's next word isn't before IWP yet: what is drawn goes to memory, and the write goes on when
+						// IWP has moved (with STPL the list stops here)
+						if (!w_on && !p_any)
+						begin
+							end_set <= end_set | 32'h00000400 | (32'(gc_icntl[0] && gc_icntl[2]) << 9);
+							l_mid <= !gc_icntl[2]; l_ret <= 1'b0;
+							c_flush <= 1'b1;
+							st <= I_FLUSH;
+						end
+					end
+					else if (f_ok)
 					begin
 						gc_irp <= gc_irp + 32'd4;
 						ls_we <= 1'b1;
@@ -1586,14 +2061,33 @@ module m2_te (
 					ms_req <= 5'd0; ms_wp <= 5'd0; ms_wpd <= 5'd0; ms_rp <= 5'd0;
 					ms_arm <= tm_src[1:0] != 2'd0;
 					mm_cmp <= 1'b0;
-					if (TXCOMP && tm_ldcntl[9:8] == 2'd0 && tm_ldcntl[10] && cx_dbits != 6'd0)
+					mm_unc <= 1'b0;
+					if (TXUNC && tm_ldcntl[9:8] == 2'd0 && !tm_ldcntl[10] && tm_count[27:0] != 28'd0 && tm_uvmax[31:16] != 16'd0)
+					begin
+						// uncompressed: from the word that holds the first source bit (tm_src's line and beats as any load's), asked for until
+						// the rows are done
+						mm_unc <= 1'b1;
+						mm_pip <= 1'b0;
+						mm_n <= 28'd1;
+						mm_src <= {tm_src[31:2], 2'b00};
+						ms_arm <= 1'b0;
+						ms_left <= 29'h00ffffff; ms_more <= 1'b1;
+						ux_sb <= {tm_src, tm_ldcntl[2:0]} + 35'(tm_uvmax[15:0]);
+						ux_rows <= tm_count[27:0] - 28'd1;
+						ux_rem <= tm_uvmax[31:16];
+						ux_drop <= {tm_src[1:0], tm_ldcntl[2:0]};
+						ux_dp <= 1'b1; ux_seek <= 1'b0; ux_end <= 1'b0;
+						cx_acc <= 64'd0; cx_n <= 7'd0; cx_out <= 64'd0; cx_on <= 7'd0; cx_grp <= 1'b0; cx_pe <= 1'b0; cx_e <= 1'b0;
+						st <= T_MM;
+					end
+					else if (TXCOMP && tm_ldcntl[9:8] == 2'd0 && tm_ldcntl[10] && cx_dbits != 6'd0)
 					begin
 						// compressed: as many source bytes as it takes (asked for until the texels are done), from bit 0 of the first
 						mm_cmp <= 1'b1;
 						mm_pip <= 1'b0;
 						mm_n <= 28'd1;
 						ms_left <= 29'h00ffffff; ms_more <= 1'b1;
-						cx_acc <= 64'd0; cx_n <= 7'd0; cx_out <= 64'd0; cx_on <= 7'd0; cx_grp <= 1'b0; cx_pe <= 1'b0;
+						cx_acc <= 64'd0; cx_n <= 7'd0; cx_out <= 64'd0; cx_on <= 7'd0; cx_grp <= 1'b0; cx_pe <= 1'b0; cx_e <= 1'b0;
 						cx_left <= 30'(signed'({2'b00, tm_count[27:0]}));
 						st <= T_MM;
 					end
@@ -1629,7 +2123,7 @@ module m2_te (
 							ms_prev <= ms_raw;
 							mm_src <= mm_src + 32'd4;
 						end
-						else if (mm_cmp)
+						else if (mm_cmp || mm_unc)
 						begin
 							ms_prev <= ms_raw;
 							mm_src <= mm_src + 32'd4;
@@ -1649,7 +2143,7 @@ module m2_te (
 							mm_n <= ms_two ? mm_n - 28'd8 : mm_n < 28'd4 ? 28'd0 : mm_n - 28'd4;
 						end
 					end
-					if (mm_cmp && mm_n != 28'd0)
+					if ((mm_cmp || mm_unc) && mm_n != 28'd0)
 					begin : cx
 						logic [63:0] acc, oacc;
 						logic [6:0]  n, on, k;
@@ -1657,26 +2151,23 @@ module m2_te (
 						logic [31:0] x, w, colour, alpha, ssb, val;
 						logic [7:0]  cntl;
 						logic [15:0] ty;
-						logic [5:0]  cb;
 						logic        emit, last;
-						logic [5:0]  r, rmax;
-						logic [31:0] rep, xb2, colour2, val2, xb3, xb4, colour3, colour4, val3, val4;
-						logic        two, four, run_rep, run_last, ctl;
+						logic [31:0] xb2, colour2, val2;
+						logic        two, run_rep, run_two, run_last, ctl, r2;
 						acc = cx_acc; n = cx_n; oacc = cx_out; on = cx_on;
-						emit = 1'b0; last = 1'b0; val = cx_val; r = 6'd1; val2 = 32'h0; ctl = 1'b0;
+						emit = 1'b0; last = 1'b0; val = cx_val; val2 = cx_val; r2 = 1'b0; ctl = 1'b0;
 						if (cx_word) begin acc = {acc[31:0], ms_w[7:0], ms_w[15:8], ms_w[23:16], ms_w[31:24]}; n = n + 7'd32; end
-						// a run's texel again (or a string's that reads no bits, all the same texel): as many a clock as fit in 32 bits
-						case (cx_dbits)
-							6'd1: rmax = 6'd32;
-							6'd2: rmax = 6'd16;
-							6'd4: rmax = 6'd8;
-							default: rmax = cx_dbits <= 6'd6 ? 6'd5 : cx_dbits <= 6'd8 ? 6'd4 : cx_dbits <= 6'd10 ? 6'd3 : cx_dbits <= 6'd16 ? 6'd2 : 6'd1;
-						endcase
+						// (an uncompressed row's first word: the bits before the row's first aren't the load's)
+						if (mm_unc && ux_dp && cx_word) begin n = n - 7'(ux_drop); ux_dp <= 1'b0; end
+						// a run's texel again (or a string's that reads no bits, all the same texel): two a clock, of up to 16 bits each
 						run_rep = cx_grp && cx_have && (!cx_str || (cx_cbits == 6'd0 && cx_ab == 4'd0 && !cx_ssb));
-						run_last = run_rep && cx_cnt <= 7'(rmax);
+						run_two = cx_dbits <= 6'd16 && cx_cnt >= 7'd2;
+						run_last = run_rep && (cx_cnt == 7'd1 || (cx_cnt == 7'd2 && run_two));
 						// the next field's bits from the source, one extractor for all: a control byte, or a texel's ssb, alpha or colour (fk 0, 1, 2).
 						// A run's last texels read none, so the next control byte comes with them
-						if (!cx_grp || run_last) begin k = 7'd8; fk = 2'd2; end
+						// (an uncompressed load: the row's next bits, up to 32)
+						if (mm_unc) begin k = ux_k; fk = 2'd2; end
+						else if (!cx_grp || run_last) begin k = 7'd8; fk = 2'd2; end
 						else if (cx_tr) begin k = 7'd0; fk = 2'd2; end
 						else if (cx_fs == 2'd0 && cx_ssb) begin k = 7'd1; fk = 2'd0; end
 						else if (cx_fs != 2'd2 && cx_ab != 4'd0) begin k = 7'(cx_ab); fk = 2'd1; end
@@ -1686,12 +2177,35 @@ module m2_te (
 						two = cx_grp && cx_str && !cx_tr && cx_fs == 2'd0 && cx_ab == 4'd0 && !cx_ssb && cx_cbits != 6'd0 && cx_cbits <= 6'd16
 							&& cx_dbits <= 6'd16 && cx_cnt >= 7'd2 && n >= (k << 1);
 						xb2 = 32'(acc >> (n - (k << 1))) & 32'((33'd1 << k) - 33'd1);
-						// (and four, of up to 8 bits each into texels of up to 8 bits)
-						four = two && cx_cbits <= 6'd8 && cx_dbits <= 6'd8 && cx_cnt >= 7'd4 && n >= (k << 2);
-						xb3 = 32'(acc >> (n - (k << 1) - k)) & 32'((33'd1 << k) - 33'd1);
-						xb4 = 32'(acc >> (n - (k << 2))) & 32'((33'd1 << k) - 33'd1);
-						val3 = 32'h0; val4 = 32'h0;
-						if (!cx_grp)
+						if (mm_unc)
+						begin
+							// an uncompressed load's bits to the packer, as many a clock as the row has left, up to 32, when they're all in
+							if (!ux_end && !ux_seek && !(ux_dp && !cx_word) && n >= k)
+							begin
+								n = n - k;
+								val = x;
+								emit = 1'b1;
+								if (ux_rem == 16'(k))
+								begin
+									if (ux_rows == 28'd0)
+									begin
+										// the load's last bit: it's in the newer word in acc if fewer than 32 bits are left after it, else the older
+										ux_end <= 1'b1;
+										ux_aw <= n < 7'd32 ? acc[31:0] : acc[63:32];
+									end
+									else
+									begin
+										ux_rows <= ux_rows - 28'd1;
+										ux_rem <= tm_uvmax[31:16];
+										// (rows not end to end in the source: the reader starts again at the next row's first bit, below)
+										if (tm_uvmax[15:0] != tm_uvmax[31:16]) begin ux_seek <= 1'b1; ms_left <= 29'd0; ms_more <= 1'b0; end
+									end
+								end
+								else ux_rem <= ux_rem - 16'(k);
+							end
+							last = ux_end;
+						end
+						else if (!cx_grp)
 						begin
 							if (cx_left <= 30'sd0) last = 1'b1;
 							else if (n >= 7'd8) ctl = 1'b1;
@@ -1701,11 +2215,10 @@ module m2_te (
 							// a texel: read (for each of a string, or once for a run), then written
 							if (run_rep)
 							begin
-								// (as many as are left of the group, up to rmax; the load's count is only looked at between groups, as before)
-								r = rmax;
-								if (cx_cnt < 7'(r)) r = 6'(cx_cnt);
+								// (the load's count is only looked at between groups, as before)
+								r2 = run_two;
 								emit = 1'b1;
-								if (run_last && cx_left - $signed(30'(r)) > 30'sd0 && n >= 7'd8) ctl = 1'b1;
+								if (run_last && cx_left - (r2 ? 30'sd2 : 30'sd1) > 30'sd0 && n >= 7'd8) ctl = 1'b1;
 							end
 							else if (n >= k)
 							begin
@@ -1725,6 +2238,7 @@ module m2_te (
 									end
 									val = (colour & 32'((33'd1 << cx_dcb) - 33'd1)) | ((alpha & 32'((33'd1 << cx_dab) - 33'd1)) << cx_dcb)
 										| ((ssb & 32'(cx_dsb)) << (cx_dcb + 6'(cx_dab)));
+									val2 = val;
 									cx_val <= val;
 									cx_have <= 1'b1;
 									cx_fs <= 2'd0;
@@ -1736,27 +2250,15 @@ module m2_te (
 										val2 = (colour2 & 32'((33'd1 << cx_dcb) - 33'd1)) | ((alpha & 32'((33'd1 << cx_dab) - 33'd1)) << cx_dcb)
 											| ((ssb & 32'(cx_dsb)) << (cx_dcb + 6'(cx_dab)));
 										cx_val <= val2;
-										r = 6'd2;
-										if (four)
-										begin
-											n = n - (k << 1);
-											colour3 = cx_lit ? xb3 : xb3 + 32'(cx_cnst[7:0]);
-											colour4 = cx_lit ? xb4 : xb4 + 32'(cx_cnst[7:0]);
-											val3 = (colour3 & 32'((33'd1 << cx_dcb) - 33'd1)) | ((alpha & 32'((33'd1 << cx_dab) - 33'd1)) << cx_dcb)
-												| ((ssb & 32'(cx_dsb)) << (cx_dcb + 6'(cx_dab)));
-											val4 = (colour4 & 32'((33'd1 << cx_dcb) - 33'd1)) | ((alpha & 32'((33'd1 << cx_dab) - 33'd1)) << cx_dcb)
-												| ((ssb & 32'(cx_dsb)) << (cx_dcb + 6'(cx_dab)));
-											cx_val <= val4;
-											r = 6'd4;
-										end
+										r2 = 1'b1;
 									end
 								end
 							end
 							if (emit)
 							begin
-								cx_left <= cx_left - 30'(r);
-								cx_cnt <= cx_cnt - 7'(r);
-								if (cx_cnt == 7'(r)) cx_grp <= 1'b0;
+								cx_left <= cx_left - (r2 ? 30'sd2 : 30'sd1);
+								cx_cnt <= cx_cnt - (r2 ? 7'd2 : 7'd1);
+								if (cx_cnt == (r2 ? 7'd2 : 7'd1)) cx_grp <= 1'b0;
 							end
 						end
 						if (ctl)
@@ -1778,33 +2280,22 @@ module m2_te (
 							cx_have <= 1'b0;
 							cx_grp <= 1'b1;
 						end
-						// the packer, a clock behind the decoder: the texel's bits at the top of cx_pv, put in after the cx_on bits at the top of cx_out; a
-						// word's the top 32 when there are 32 (and what's left at the end, padded with zeros, as MAME's)
-						cx_pe <= emit;
-						cx_pv <= (val << (6'd32 - cx_dbits)) | (two && emit ? val2 << (7'd32 - (7'(cx_dbits) << 1)) : 32'h0)
-							| (four && emit ? (val3 << (7'd32 - (7'(cx_dbits) * 7'd3))) | (val4 << (7'd32 - (7'(cx_dbits) << 2))) : 32'h0);
-						cx_pr <= r;
-						cx_pp <= two && emit;
+						// the packer, two clocks behind the decoder: the texel or the two (cx_v1, cx_v2); then their bits at the top of cx_pv;
+						// then put in after the cx_on bits at the top of cx_out. A word's the top 32 when there are 32 (and what's left at the
+						// end, padded with zeros, as MAME's; an uncompressed load's with the rest of ux_aw, as the chip's). An uncompressed load's
+						// pieces are cx_k1 bits (1 to 32) each
+						cx_e <= emit; cx_v1 <= val; cx_v2 <= val2; cx_r2 <= r2; cx_k1 <= 6'(k);
+						cx_pe <= cx_e; cx_p2 <= cx_r2; cx_k2 <= cx_k1;
+						cx_pv <= (cx_v1 << (6'd32 - (mm_unc ? cx_k1 : cx_dbits))) | (cx_r2 ? cx_v2 << (7'd32 - (7'(cx_dbits) << 1)) : 32'h0);
 						if (cx_pe)
 						begin
-							// (a string's two texels are both in cx_pv; a run's one is repeated)
-							// (1, 2, 4 and 8-bit texels repeat as a pattern; others up to five times, by shifts; then only the cx_pr texels' bits)
-							case (cx_dbits)
-								6'd1: rep = {32{cx_pv[31]}};
-								6'd2: rep = {16{cx_pv[31:30]}};
-								6'd4: rep = {8{cx_pv[31:28]}};
-								6'd8: rep = {4{cx_pv[31:24]}};
-								default: rep = cx_pv | (cx_pr > 6'd1 ? cx_pv >> cx_dbits : 32'h0) | (cx_pr > 6'd2 ? cx_pv >> (7'(cx_dbits) << 1) : 32'h0)
-									| (cx_pr > 6'd3 ? cx_pv >> (7'(cx_dbits) * 7'd3) : 32'h0) | (cx_pr > 6'd4 ? cx_pv >> (7'(cx_dbits) << 2) : 32'h0);
-							endcase
-							if (cx_pp) rep = cx_pv;
-							else rep = rep & ~(32'hffffffff >> (7'(cx_dbits) * 7'(cx_pr)));
-							oacc = oacc | ({rep, 32'h0} >> on);
-							on = on + 7'(cx_dbits) * 7'(cx_pr);
+							oacc = oacc | ({cx_pv, 32'h0} >> on);
+							on = on + (mm_unc ? 7'(cx_k2) : cx_p2 ? 7'(cx_dbits) << 1 : 7'(cx_dbits));
 						end
-						if (on >= 7'd32 || (last && on != 7'd0 && !cx_pe))
+						if (on >= 7'd32 || (last && on != 7'd0 && !cx_pe && !cx_e))
 						begin
 							w = oacc[63:32];
+							if (mm_unc && on < 7'd32) w = w | (ux_aw & (32'hffffffff >> on));
 							oacc = {oacc[31:0], 32'h0};
 							on = on >= 7'd32 ? on - 7'd32 : 7'd0;
 							// (the texture memory's words have the first byte in bits 7:0)
@@ -1815,20 +2306,33 @@ module m2_te (
 							mm_dst <= mm_dst + 14'd4;
 						end
 						cx_acc <= acc; cx_n <= n; cx_out <= oacc; cx_on <= on;
-						if (last && on == 7'd0 && !cx_pe)
+						if (last && on == 7'd0 && !cx_pe && !cx_e)
 						begin
 							mm_n <= 28'd0;
 							ms_left <= 29'd0; ms_more <= 1'b0;
 						end
 					end
+					// an uncompressed load's next row from elsewhere in the source: once the lines asked for are all in, the reader starts
+					// again at the word that holds the row's first bit
+					if (TXUNC && mm_unc && ux_seek && ms_req == ms_wp)
+					begin
+						ms_a <= ux_sb[34:8]; ms_skip <= ux_sb[7:6]; mm_src <= {ux_sb[34:5], 2'b00};
+						ms_req <= 5'd0; ms_wp <= 5'd0; ms_wpd <= 5'd0; ms_rp <= 5'd0;
+						ms_left <= 29'h00ffffff; ms_more <= 1'b1;
+						ux_drop <= ux_sb[4:0]; ux_dp <= 1'b1; ux_seek <= 1'b0;
+						ux_sb <= ux_sb + 35'(tm_uvmax[15:0]);
+						cx_acc <= 64'd0; cx_n <= 7'd0;
+					end
 				end
 				I_AFTER:
 					// (a list's end, or a stop, waits for the last triangle's pixels)
-					if (gc_irp == gc_iwp)
+					if (l_room == 30'd0)
 					begin
 						if (!w_on && !p_any)
 						begin
-							end_set <= end_set | 32'h00000400 | (32'(gc_icntl[0]) << 9);
+							// (IWP resumes it unless an instruction paused it or STPL stops it: only those are a stop, with its interrupt)
+							end_set <= end_set | 32'h00000400 | (32'(gc_icntl[0] && (run_stop || gc_icntl[2])) << 9);
+							l_end <= !run_stop && !gc_icntl[2];
 							c_flush <= 1'b1;
 							st <= I_FLUSH;
 						end
@@ -1881,6 +2385,18 @@ module m2_te (
 					vf_v <= 1'b0;
 					if (vf_i == 4'd9) st <= V_DONE;
 					else if (!v_have) begin fw_q <= 32'h0; vf_d <= vf_i; vf_v <= 1'b1; vf_i <= vf_i + 4'd1; end
+					else if (l_wait)
+					begin
+						// the vertex's next word isn't before IWP yet: the triangles that are whole are drawn and go to memory, and the
+						// vertex goes on when IWP has moved (with STPL the list stops here)
+						if (!w_on && !p_any)
+						begin
+							end_set <= end_set | 32'h00000400 | (32'(gc_icntl[0] && gc_icntl[2]) << 9);
+							l_mid <= !gc_icntl[2]; l_ret <= 1'b1;
+							c_flush <= 1'b1;
+							st <= I_FLUSH;
+						end
+					end
 					else if (f_ok)
 					begin
 						fw_q <= f_w;
@@ -1943,35 +2459,22 @@ module m2_te (
 							if (aria == 30'sh0) st <= E_NEXT;
 						end
 						default:
-						begin
-							fa_aria <= utof(ar_n, ar_u);
-							fd_i <= 5'd0;
-							fd_r <= 26'h0800000;
-							fd_q <= 27'd0;
-							fd_run <= 1'b1;
-							div_i <= 2'd0;
-							st <= S_DIV0;
-						end
+							// (the last triangle's 1/area, should it have had no jobs, finishes first: a net, it's long done)
+							if (fd_run || fd_pend) ss <= ss;
+							else
+							begin
+								fa_aria <= utof(ar_n, ar_u);
+								fd_i <= 5'd0;
+								fd_r <= 26'h0800000;
+								fd_q <= 27'd0;
+								fd_run <= 1'b1;
+								fd_pend <= 1'b1;
+								fc_i <= 3'd0;
+								fc_run <= 1'b1;
+								div_i <= 2'd0;
+								st <= S_DIV0;
+							end
 					endcase
-				end
-				S_FD: if (!fd_run) st <= S_FDE;
-				S_FDE:
-				begin
-					logic [7:0] e;
-					logic [24:0] mt;
-					if (fd_q[26])
-					begin
-						e = 8'd254 - fa_aria[30:23];
-						mt = 25'h0800000;
-					end
-					else
-					begin
-						e = 8'd253 - fa_aria[30:23];
-						mt = {1'b0, fd_q[25:2]} + 25'(fd_q[1] && (fd_q[2] || fd_q[0] || fd_r != 26'd0));
-						if (mt[24]) begin e = e + 8'd1; mt = 25'h0800000; end
-					end
-					rf_we <= 1'b1; rf_wa <= rf_ad(3'd0, 5'd23); rf_wd <= {fa_aria[31], e, mt[22:0]};
-					st <= S_XYS;
 				end
 				S_DIV0:
 				begin
@@ -2005,91 +2508,32 @@ module m2_te (
 					endcase
 					div_i <= div_i + 2'd1;
 					ss <= 4'd0;
-					st <= div_i == 2'd2 ? S_FD : S_DIV0;
+					st <= div_i == 2'd2 ? S_XYS : S_DIV0;
 				end
 				S_XYS:
 				begin
 					// x12 - xstep0 * y12, and so on
 					ss <= ss + 4'd1;
 					case (ss)
-						4'd0: begin mx_a <= 18'(xstep0); mx_b <= 18'(y12); end
-						4'd1: begin mx_a <= 18'(xstep1); mx_b <= 18'(y23); end
+						4'd0: begin mx_a <= 18'(xstep0); mx_b <= 18'(y12); fc_c <= xstepl; end
+						4'd1: begin mx_a <= 18'(xstep1); mx_b <= 18'(y23); rf_we <= 1'b1; rf_wa <= rf_ad(3'd0, 5'd22); rf_wd <= fc_f; end
 						4'd2: begin mx_a <= 18'(xstepl); mx_b <= 18'(y31); xys0 <= x12 - 14'(mx_r); end
 						4'd3: xys1 <= x23 - 14'(mx_r);
 						default:
 						begin
 							xysl <= x31 - 14'(mx_r);
 							dy0 <= -y12; dy1 <= -y23; dyl <= -y31;
-							fc_i <= 3'd0;
-							st <= S_FC;
+							st <= S_ATTR;
 						end
 					endcase
 				end
-				S_FC:
-				begin
-					// the value a clock, its conversion the next
-					case (fc_i)
-						3'd0: fc_c <= y23;
-						3'd1: fc_c <= y31;
-						3'd2: fc_c <= y12;
-						3'd3: fc_c <= x23;
-						3'd4: fc_c <= x31;
-						3'd5: fc_c <= x12;
-						default: fc_c <= xstepl;
-					endcase
-					if (fc_i != 3'd0)
-					begin
-						rf_we <= 1'b1; rf_wa <= rf_ad(3'd0, 5'd16 + 5'(fc_i - 3'd1)); rf_wd <= itof(30'(fc_c));
-					end
-					fc_i <= fc_i + 3'd1;
-					if (fc_i == 3'd7) begin at_i <= 3'd0; at_mask <= 7'd0; tri_flat <= 1'b1; tri_still <= 1'b1; st <= S_ATTR; end
-				end
 				S_ATTR:
-					if (at_i == 3'd7)
+					// the scan's done (and 1/area well under way: a net, S_JOB reads it 42 clocks on)
+					if (sc == SC_ATTR && at_i == 3'd7 && !(fd_run && fd_i < 5'd14))
 					begin
 						if (at_mask == 7'd0) st <= E_START;
 						else begin j_m <= 4'd13; j_v <= 4'd0; st <= S_JOB; end
 					end
-					else if (!at_have)
-					begin
-						e_s[at_i] <= '0; dx_s[at_i] <= '0; sl_s[at_i] <= '0;
-						at_i <= at_i + 3'd1;
-					end
-					else if (at_i[2])
-					begin
-						at_mask[at_i] <= 1'b1;
-						tri_still <= 1'b0;          // (U, V and W always step: never flat)
-						at_i <= at_i + 3'd1;
-					end
-					else
-					begin
-						vr_a <= {v_top, af(at_i)};
-						st <= S_Q1;
-					end
-				S_Q1: begin vr_a <= {v_mid, af(at_i)}; st <= S_Q2; end
-				S_Q2: begin q1f <= vr_q; vr_a <= {v_bot, af(at_i)}; st <= S_Q3; end
-				S_Q3: begin q2f <= vr_q; st <= S_Q4; end
-				S_Q4: begin q3f <= vr_q; st <= S_OP; end
-				S_OP:
-					// (a colour the same at all three corners: whole numbers up to 255, so nothing rounds, and the slopes come to nothing)
-					if (q1f == q2f && q1f == q3f)
-					begin
-						sl_s[at_i] <= '0; dx_s[at_i] <= '0;
-						fx_f <= q1f; fx_sh <= 11'(q1f[30:23]) - 11'sd127 - 11'(af_bits(at_i)); fx_at <= at_i; fx_to <= 2'd2;
-						st <= S_FX1;
-					end
-					else
-					begin
-						at_mask[at_i] <= 1'b1;
-						tri_flat <= 1'b0; tri_still <= 1'b0;
-						at_i <= at_i + 3'd1;
-						st <= S_ATTR;
-					end
-				S_FX1:
-				begin
-					at_i <= at_i + 3'd1;
-					st <= S_ATTR;
-				end
 				S_JOB:
 				begin
 					fsub <= 1'b0;
@@ -2132,6 +2576,9 @@ module m2_te (
 					y <= y1;
 					cf_short <= 14'sd0; cf_long <= 14'sd0;
 					omit_right <= 1'b1;
+`ifdef TE_MIPMAP
+					vl_cv <= 1'b0; vl_any <= 1'b0; vl_tri <= 1'b1;
+`endif
 					xs <= x1;
 					if (y1 == y2)
 					begin
@@ -2160,6 +2607,90 @@ module m2_te (
 				default: st <= I_STOP;
 			endcase
 
+			// ---- beside the set-up's states: the attribute scan, fc0-5, 1/area's float ----
+			if (!ls_hold)
+			begin
+				if (st == S_SORT)
+				begin
+					at_i <= 3'd0; at_mask <= 7'd0; tri_flat <= 1'b1; tri_still <= 1'b1;
+					sc <= SC_ATTR;
+				end
+				else if (st == E_NEXT) sc <= SC_IDLE;   // (or none: culled)
+				else
+				case (sc)
+					SC_ATTR:
+						if (at_i != 3'd7)
+						begin
+							if (!at_have)
+							begin
+								e_s[at_i] <= '0; dx_s[at_i] <= '0; sl_s[at_i] <= '0;
+								at_i <= at_i + 3'd1;
+							end
+							else if (at_i[2])
+							begin
+								at_mask[at_i] <= 1'b1;
+								tri_still <= 1'b0;          // (U, V and W always step: never flat)
+								at_i <= at_i + 3'd1;
+							end
+							else
+							begin
+								vr_a <= {v_top, af(at_i)};
+								sc <= SC_Q1;
+							end
+						end
+					SC_Q1: begin vr_a <= {v_mid, af(at_i)}; sc <= SC_Q2; end
+					SC_Q2: begin q1f <= vr_q; vr_a <= {v_bot, af(at_i)}; sc <= SC_Q3; end
+					SC_Q3: begin q2f <= vr_q; sc <= SC_Q4; end
+					SC_Q4: begin q3f <= vr_q; sc <= SC_OP; end
+					SC_OP:
+						// (a colour the same at all three corners: whole numbers up to 255, so nothing rounds, and the slopes come to nothing)
+						if (q1f == q2f && q1f == q3f)
+						begin
+							sl_s[at_i] <= '0; dx_s[at_i] <= '0;
+							fx_f <= q1f; fx_sh <= 11'(q1f[30:23]) - 11'sd127 - 11'(af_bits(at_i)); fx_at <= at_i; fx_to <= 2'd2;
+							sc <= SC_FX1;
+						end
+						else
+						begin
+							at_mask[at_i] <= 1'b1;
+							tri_flat <= 1'b0; tri_still <= 1'b0;
+							at_i <= at_i + 3'd1;
+							sc <= SC_ATTR;
+						end
+					SC_FX1:
+					begin
+						at_i <= at_i + 3'd1;
+						sc <= SC_ATTR;
+					end
+					default: ;
+				endcase
+
+				// fc0-5 during the divides: the value a clock, its conversion the next
+				if (fc_run)
+				begin
+					case (fc_i)
+						3'd0: fc_c <= y23;
+						3'd1: fc_c <= y31;
+						3'd2: fc_c <= y12;
+						3'd3: fc_c <= x23;
+						3'd4: fc_c <= x31;
+						default: fc_c <= x12;
+					endcase
+					if (fc_i != 3'd0)
+					begin
+						rf_we <= 1'b1; rf_wa <= rf_ad(3'd0, 5'd16 + 5'(fc_i - 3'd1)); rf_wd <= fc_f;
+					end
+					fc_i <= fc_i + 3'd1;
+					if (fc_i == 3'd6) fc_run <= 1'b0;
+				end
+				// 1/area's float once the divider's done, in a clock no one writes the memory (S_JOB never does at 0 and 11)
+				else if (fd_pend && !fd_run && !(st == S_XYS && ss == 4'd1) && !(st == S_JOB && j_m != 4'd0 && j_m != 4'd11))
+				begin
+					rf_we <= 1'b1; rf_wa <= rf_ad(3'd0, 5'd23); rf_wd <= fd_res;
+					fd_pend <= 1'b0;
+				end
+			end
+
 			// ---- a pixel ----
 			if (w_on)
 			begin
@@ -2174,8 +2705,18 @@ module m2_te (
 							y <= y_n;
 							row_d <= row_dn; row_z <= row_zn; row_s <= row_sn;
 							k_prev <= 1'b0;
-							w_first <= 1'b1;
-							for (int i = 0; i < 7; i++) s_v[i] <= (omit_right && !wk_lr) ? e_v[i] - ddx[i] : e_v[i];
+							wk_first <= 1'b1;
+`ifdef TE_MIPMAP
+							// (a line that drew pixels latched at its X; this one compares there)
+							if (vl_any) begin vl_cx <= vl_xc; vl_cv <= 1'b1; end
+							vl_xc <= 14'(($signed({xs[13], xs}) + $signed({xe[13], xe})) >>> 1);
+							vl_any <= 1'b0;
+`endif
+							k_par <= 1'b0;
+							// (e_v - ddx on the edge's adder: ev_sum)
+							for (int i = 0; i < 6; i++) s_v[i] <= (omit_right && !wk_lr) ? ev_sum[i] : e_v[i];
+							// (1/w without the edge's integer bit: clampe)
+							s_v[A_W] <= (omit_right && !wk_lr) ? ev_sum[A_W] : val_t'({4'b0000, e_v[A_W][22:0]});
 							px <= (omit_right && !wk_lr) ? xs - 14'sd1 : xs;
 							pxe <= omit_right ? (wk_lr ? xe : xe - 14'sd1) : (wk_lr ? xe + 14'sd1 : xe - 14'sd1);
 							nx <= NX_N1;
@@ -2183,13 +2724,17 @@ module m2_te (
 					end
 				end
 				else if (k_end) px <= pxe;
-				else if (k_jump) px <= k_to;
+				else if (k_jump) begin px <= k_to; k_par <= k_par ^ k_to[0] ^ px[0]; end
 				else if (v0_go)
 				begin
 					k_prev <= fbclipdis || (k_wout && !win_in);
-					w_first <= 1'b0;
-					for (int i = 0; i < 4; i++) s_v[i] <= clamp19(wk_lr ? s_v[i] + ddx[i] : s_v[i] - ddx[i]);
-					for (int i = 4; i < 7; i++) s_v[i] <= clamp23(wk_lr ? s_v[i] + ddx[i] : s_v[i] - ddx[i]);
+					wk_first <= 1'b0;
+`ifdef TE_MIPMAP
+					vl_any <= 1'b1; vl_tri <= 1'b0;
+`endif
+					if (!v0_four) k_par <= !k_par;
+					for (int i = 0; i < 4; i++) s_v[i] <= clamp19(addsub(s_v[i], ddx[i], !wk_lr));
+					for (int i = 4; i < 7; i++) s_v[i] <= clamp23(addsub(s_v[i], ddx[i], !wk_lr));
 					px <= wk_lr ? px + (v0_four ? 14'sd4 : 14'sd1) : px - (v0_four ? 14'sd4 : 14'sd1);
 				end
 			end
@@ -2254,23 +2799,15 @@ module m2_te (
 					end
 					nx <= NX_A1;
 				end
-				NX_A1:
+				NX_A1, NX_A2:
 				begin
-					// slope, then, if it stepped back, ddx; clamped at the end of that
+					// slope (NX_A1), then, if it stepped back, ddx (NX_A2); clamped at the end of that. 1/w always steps: with perspective
+					// off too, Z (1/w) steps down the triangle (FZ-35S, bdahw v3); only U and V's divide is off then.
+					// (one adder a value for both: ev_sum)
 					for (int i = 0; i < 7; i++)
-						if ((i < 4 && !m_dshade) || ((i == A_UW || i == A_VW) && !es_cntl[1]) || (i == A_W && !persp_off))
-						begin
-							if (step_back) e_v[i] <= e_v[i] + slope[i];
-							else e_v[i] <= i < 4 ? clamp19(e_v[i] + slope[i]) : clamp23(e_v[i] + slope[i]);
-						end
-					nx <= step_back ? NX_A2 : NX_LINE;
-				end
-				NX_A2:
-				begin
-					for (int i = 0; i < 7; i++)
-						if ((i < 4 && !m_dshade) || ((i == A_UW || i == A_VW) && !es_cntl[1]) || (i == A_W && !persp_off))
-							e_v[i] <= i < 4 ? clamp19(wk_lr ? e_v[i] + ddx[i] : e_v[i] - ddx[i]) : clamp23(wk_lr ? e_v[i] + ddx[i] : e_v[i] - ddx[i]);
-					nx <= NX_LINE;
+						if ((i < 4 && !m_dshade) || ((i == A_UW || i == A_VW) && !es_cntl[1]) || i == A_W)
+							e_v[i] <= (nx == NX_A1 && step_back) ? ev_sum[i] : clampe(i, ev_sum[i]);
+					nx <= (nx == NX_A1 && step_back) ? NX_A2 : NX_LINE;
 				end
 				NX_LINE:
 				begin
@@ -2312,7 +2849,19 @@ module m2_te (
 				case (r_unit)
 					3'd0:
 						case (r_reg)
-							9'd0: gc_master <= md(gc_master, r_d, r_mode);
+							9'd0:
+							begin
+								gc_master <= mm_new;
+								// RSET (bit 0; Bulldog ASIC Specification 6.3.3, "Reset TE"): the list control stops where it is, with
+								// no interrupt. The OS's InitTE sets it (twice) when its driver starts and after a timeout or an
+								// instruction the TE doesn't have, and then writes IWP = 0: an engine left suspended by the program
+								// before would take that for more list and run on from its old IRP. (What is being drawn is left
+								// to finish; the caches keep what they hold until the next flush.)
+								if (mm_new[0])
+								begin
+									st <= I_STOP; l_end <= 1'b0; l_mid <= 1'b0; start_p <= 1'b0; run_stop <= 1'b0; end_set <= 32'h0;
+								end
+							end
 							9'd2: gc_idata <= md(gc_idata, r_d, r_mode);
 							9'd3:
 							begin
@@ -2324,13 +2873,21 @@ module m2_te (
 									if (ic_new[5]) gc_irp <= gc_idata;
 									lb_inv <= 1'b1;
 									run_stop <= 1'b0;
-									if (st == I_FLUSH) start_p <= 1'b1;
+									l_end <= 1'b0; l_mid <= 1'b0;
+									// (a start while the caches are flushed waits for the flush; one in the clock the flush ends goes
+									// ahead here: start_p set then would be left over, the TE stopped and the list never run)
+									if (st == I_FLUSH && !fl_done) start_p <= 1'b1;
 									else begin st <= I_FETCH; w_on <= 1'b0; end
 								end
 							end
 							9'd4: gc_ddata <= md(gc_ddata, r_d, r_mode);
 							9'd5: gc_dcntl <= md(gc_dcntl, r_d, r_mode);
-							9'd6: gc_iwp <= md(gc_iwp, r_d, r_mode);
+							9'd6:
+							begin
+								gc_iwp <= iwp_new;
+								// (what the TE has of the list past the old IWP may have been read before the CPU wrote it)
+								lb_inv <= 1'b1;
+							end
 							9'd7: gc_irp <= md(gc_irp, r_d, r_mode);
 							9'd8: gc_ien <= md(gc_ien, r_d, r_mode);
 							default: ;
@@ -2607,7 +3164,13 @@ module te_cache (
 	logic [15:0] q_eq;
 	always_comb for (int k = 0; k < 16; k++) q_eq[k] = qv[k] && qa[k] == l_a[QB-1:0];
 	always_ff @(posedge clk) begin q_hit <= |q_eq; fl2 <= st == C_FILL; end
+`ifdef TE_ZMIRROR
+	// (a line for the Z buffer's place goes to memory as any other, and each word to the Z buffer's copy in the clock memory takes it)
+	wire         q_mem = q_be == 8'h0 || (m_gnt && !m_busy && !f_rd);
+	wire         q_go = q_st == Q_WR && q_mem && !(q_sink && sink_wait);
+`else
 	wire         q_go = q_st == Q_WR && (q_sink ? !sink_wait : q_be == 8'h0 || (m_gnt && !m_busy && !f_rd));
+`endif
 	wire         q_end = q_go && q_n == 2'd3;
 	wire         q_push = b_go && b_n == 2'd3;
 	te_ram #(.W(64), .AW(6)) q_data (.clk, .we(b_go), .wa({q_wp, b_n}), .wd(d2_q), .re(1'b1), .ra({q_rp, q_n + 2'(q_go)}), .rd(q_d));
@@ -2696,11 +3259,20 @@ module te_cache (
 		end
 	wire  [7:0]  w_be = w_four ? 8'hff : w_a[2] ? {wbe, 4'h0} : {4'h0, wbe};
 
+`ifdef TE_ZMIRROR
+	assign m_req = st == C_FILL || iq_cnt != 2'd0 || q_st != Q_IDLE;
+`else
 	assign m_req = st == C_FILL || iq_cnt != 2'd0 || (q_st != Q_IDLE && !(q_st == Q_WR && q_sink));
+`endif
 	assign f_rd = st == C_FILL && fl2 && !q_hit && m_gnt && !(p_v[0] && p_v[1]);
 	assign m_rd = f_rd;
+`ifdef TE_ZMIRROR
+	assign m_we = q_st == Q_WR && m_gnt && q_be != 8'h0 && !(q_sink && sink_wait) && !f_rd;
+	assign m_sink = q_st == Q_WR && q_sink && q_mem;
+`else
 	assign m_we = q_st == Q_WR && m_gnt && q_be != 8'h0 && !q_sink && !f_rd;
 	assign m_sink = q_st == Q_WR && q_sink;
+`endif
 	assign m_a = q_st != Q_IDLE && !f_rd ? {4'h4, q_t, q_i, q_n} : {4'h4, l_a, 2'b00};
 	assign m_wd = q_d;
 	assign m_be = q_be;
@@ -2927,6 +3499,7 @@ module te_zc #(
 	input  logic [24:5]  nr_ln,
 	input  logic         flush,          // (a clock long) every line to the queue, then none here
 	output logic         flushed,
+	input  logic         nrd,            // the pixels coming in don't need the value their Z read gives (their Z test's answer can't depend on it)
 
 	output logic         l_rd,           // a line read: one at a time, taken when l_rbusy is low; l_ready with its data
 	output logic [24:5]  l_ra,
@@ -2936,6 +3509,7 @@ module te_zc #(
 	output logic         l_we,           // a line written, taken unless the queue's full
 	output logic [24:5]  l_wa,
 	output logic [255:0] l_wdata,
+	output logic [31:0]  l_wbe,          // its bytes to be written: those that hold a value (the others stay as the SDRAM has them)
 	input  logic         l_wfull,
 
 	output logic [24:5]  k_ln,           // the line to be fetched: is it the fast clear's value (k_hit, a clock later)?
@@ -2944,16 +3518,24 @@ module te_zc #(
 );
 	localparam int N = 1 << IB, TW = 20 - IB;
 	// the fetcher: one line at a time, what a pixel waits for first (a write before a read: the write's the older pixel, and one line may be
-	// both's place), else the line ahead. The read's asked for first; the line it replaces goes to the queue while it comes
-	typedef enum logic [3:0] { F_IDLE, F_EV0, F_EV1, F_EV2, F_REQ, F_WAIT, F_SET, F_WALK, F_WLOOK, F_END } fst_t;
+	// both's place), else the line ahead. The read's asked for first; the line it replaces goes to the queue while it comes.
+	// A line is fetched without reading the SDRAM when nothing will look at what it holds before a pixel writes it: for a write that
+	// misses (the cache allocates on a write), unless a read waiting on the same line wants its value; for a read, or a line ahead, while
+	// the pixels don't need their Z read's value (nrd: Mercury's screen clears). Each of a line's 16 values has a valid bit beside it in
+	// the data RAMs: such a line comes in with none valid, a pixel's write makes its value valid. A read that wants its value and finds it
+	// not valid misses: the line is written out (F_EV2) and read back (F_RQ2: the SDRAM's controller takes a read after the writes of its
+	// line queued before it), so it then holds the SDRAM's values merged with the pixels'. A line written out writes only its valid
+	// values' bytes (l_wbe, the SDRAM's byte masks): the others are as the SDRAM had them, what a read would have brought
+	typedef enum logic [3:0] { F_IDLE, F_EV0, F_EV1, F_EV2, F_REQ, F_WAIT, F_SET, F_WALK, F_WLOOK, F_END, F_RQ2 } fst_t;
 	fst_t         f_st;
 	logic         r_v, w_v, w_done, w_go;
+	logic         r_nrd;                 // nrd with the read's pixel
 	logic [24:1]  r_a, w_a;
 	always_ff @(posedge clk)
 		if (rst) begin r_v <= 1'b0; w_v <= 1'b0; w_done <= 1'b0; end
 		else
 		begin
-			if (r_adv) begin r_v <= r_n; r_a <= r_na; end
+			if (r_adv) begin r_v <= r_n; r_a <= r_na; r_nrd <= nrd; end
 			else if (f_st == F_END) r_v <= 1'b0;    // (no pixel's left after a flush: nothing then to fetch)
 			if (w_adv) begin w_v <= w_n; w_a <= w_na; w_done <= 1'b0; end
 			else if (w_go) w_done <= 1'b1;
@@ -2968,7 +3550,10 @@ module te_zc #(
 	logic         v_d;
 	logic [TW-1:0]  v_t;
 	logic         f_got;                 // the read's come while the line it replaces went
-	logic         f_kc;                  // the line's the fast clear's value: no read
+	logic         f_kc;                  // the line's the fast clear's value, or comes without a read: no read
+	logic         f_nr;                  // the fetch needs no read
+	logic         f_nrv;                 // the line comes without a read: its values not valid
+	logic         f_self;                // the line's here, with a value a read wants not valid: written out, then read back
 
 	// the tags, a RAM for each look: the read's, the write's, the fetcher's, the fetcher's two lines ahead. A tag's stored with its line's
 	// valid bit (block RAM, not a register per line: in Hell Night's 512 lines those and their five looks were most of this cache's logic).
@@ -2986,7 +3571,10 @@ module te_zc #(
 	function automatic logic t_has(input logic [TW:0] tq, input logic [24:5] ln);   // a look's line there, valid
 		return tq == {1'b1, ln[24:IB+5]} && !f_walk && !(f_inv && ln[IB+4:5] == f_i);
 	endfunction
-	wire          r_hit = t_has(tr_q, r_a[24:5]);
+	// (a read hits when its line's here and its value's valid, or its pixel doesn't need the value; a write when its line's here)
+	logic [15:0]  dr_v, dv_v;
+	wire          r_tag = t_has(tr_q, r_a[24:5]);
+	wire          r_hit = r_tag && (r_nrd || dr_v[r_a[4:1]]);
 	wire          w_hit = t_has(tw_q, w_a[24:5]);
 
 	// the data, a copy for the pixels' reads and one for the lines put out. A pixel's write and a line's arrival share the write port, the line first
@@ -2995,19 +3583,23 @@ module te_zc #(
 	assign        w_stall = w_v && !w_done && !w_go;
 	assign        r_stall = r_v && !r_hit;
 	// each line's dirty bit, a RAM beside the data's (no register per line: at Z_CACHE_IB 11 those and their looks were 2,000+ ALMs),
-	// written through the data's port: a pixel's write sets it, a line's arrival clears it (sets it: the fast clear's line, not in the
-	// SDRAM). Read at f_i a clock later, as the data for the queue is, and only with the line's valid bit (a walk leaves a line's bit
-	// as it was when it clears the line's valid one)
+	// written through the data's port: a pixel's write sets it, a line's arrival clears it. Read at f_i a clock later, as the data for
+	// the queue is, and only with the line's valid bit (a walk leaves a line's bit as it was when it clears the line's valid one).
+	// (The fast clear's line arrives clean too: the map still has it when it leaves unwritten. It used to arrive dirty, and was then
+	// written to the SDRAM as the clear's value when it left: over what the color cache had put in that line meanwhile, when a list
+	// tests Z and draws into the Z buffer's memory through the color path. IMSA's shadow volume does: 8 or 16 pixels of its marks lost)
 	logic         dt_q, v_vld;
-	te_ram #(.W(1), .AW(IB)) dirt (.clk, .we(f_we || w_go), .wa(f_we ? f_i : w_a[IB+4:5]), .wd(f_we ? f_kc : 1'b1), .re(1'b1), .ra(f_i), .rd(dt_q));
+	te_ram #(.W(1), .AW(IB)) dirt (.clk, .we(f_we || w_go), .wa(f_we ? f_i : w_a[IB+4:5]), .wd(!f_we), .re(1'b1), .ra(f_i), .rd(dt_q));
 	wire  [15:0]  d_le = f_we ? 16'hffff : w_go ? 16'(1) << w_a[4:1] : 16'h0000;
 	wire  [255:0] d_wd = f_we ? (f_kc ? {16{k_c}} : l_rdata) : {16{wd[7:0], wd[15:8]}};
 	wire  [IB-1:0] d_wa = f_we ? f_i : w_a[IB+4:5];
+	wire          d_wv = !f_we || !f_nrv;  // (the values' valid bits: a pixel's value valid, a line's as it came)
 	logic [255:0] dr_q, dv_q;
-	te_lram #(.AW(IB)) d_r (.clk, .le(d_le), .wa(d_wa), .wd(d_wd), .ra(r_ix), .rd(dr_q));
-	te_lram #(.AW(IB)) d_v (.clk, .le(d_le), .wa(d_wa), .wd(d_wd), .ra(f_i), .rd(dv_q));
+	te_lram #(.AW(IB)) d_r (.clk, .le(d_le), .wa(d_wa), .wd(d_wd), .wv(d_wv), .ra(r_ix), .rd(dr_q), .rv(dr_v));
+	te_lram #(.AW(IB)) d_v (.clk, .le(d_le), .wa(d_wa), .wd(d_wd), .wv(d_wv), .ra(f_i), .rd(dv_q), .rv(dv_v));
 	wire  [15:0]  q16 = dr_q[16 * r_a[4:1] +: 16];
 	assign        q = {q16[7:0], q16[15:8]};
+	always_comb for (int i = 0; i < 16; i++) l_wbe[2 * i +: 2] = {2{dv_v[i]}};
 
 	// the lines ahead: the one after the line the reads will be on, then the one after that, looked for in the fetcher's tags a clock before
 	wire  [24:5]  r_ln = r_adv ? r_na[24:5] : r_a[24:5];
@@ -3040,8 +3632,11 @@ module te_zc #(
 	wire          r_miss = r_v && !r_hit;
 	wire          w_miss = w_v && !w_done && !w_hit;
 
-	assign l_rd = f_st == F_REQ && !k_hit;
+	assign l_rd = (f_st == F_REQ && !k_hit && !f_nr && !f_self) || f_st == F_RQ2;
 	wire  [24:5]  f_nx = w_miss ? w_a[24:5] : r_miss ? r_a[24:5] : p_want1 ? p_ln : n_want ? n_ln : p_ln2;
+	// (the fetch to come needs no read: a write's, unless the read waiting is on its line and wants its value; a read's when its pixel
+	// doesn't want the value; a line ahead's when the pixels coming in don't)
+	wire          f_nr_n = w_miss ? !(r_v && !r_nrd && r_a[24:5] == w_a[24:5]) : r_miss ? r_nrd : nrd;
 	assign k_ln = f_st == F_IDLE ? f_nx : {f_t, f_i};
 	assign l_ra = {f_t, f_i};
 	// the line going out was dirty: its bit and its valid bit, both read at f_i (in F_EV2 the data's read of F_EV1's clock)
@@ -3072,11 +3667,20 @@ module te_zc #(
 					else if (r_miss || w_miss || p_want)
 					begin
 						{f_t, f_i} <= f_nx;
+						f_nr <= f_nr_n;
+						f_self <= !w_miss && r_miss && r_tag;
 						f_st <= F_REQ;
 					end
 				// (the line there goes: no pixel writes it from the next clock, and the one it may have this clock is in the RAM for the read
-				// after; its tag's read meanwhile)
-				F_REQ: begin f_inv <= 1'b1; f_kc <= k_hit; if (k_hit || !l_rbusy) f_st <= F_EV1; end
+				// after; its tag's read meanwhile. A line read back after it's written out (f_self) is read in F_RQ2, not as the fast clear's)
+				F_REQ:
+				begin
+					f_inv <= 1'b1;
+					f_kc <= !f_self && (k_hit || f_nr);
+					f_nrv <= !f_self && !k_hit && f_nr;
+					if (f_self || k_hit || f_nr || !l_rbusy) f_st <= F_EV1;
+				end
+				F_RQ2: if (!l_rbusy) f_st <= F_WAIT;
 				F_EV0: f_st <= F_EV1;
 				F_EV1: begin v_vld <= tp_q[TW]; v_t <= tp_q[TW-1:0]; f_st <= F_EV2; if (l_ready) f_got <= 1'b1; end
 				F_EV2:
@@ -3085,7 +3689,7 @@ module te_zc #(
 					if (!v_d || !l_wfull)
 					begin
 						if (f_walk) f_st <= f_i == IB'(N - 1) ? F_END : F_WALK;
-						else f_st <= F_WAIT;
+						else f_st <= f_self ? F_RQ2 : F_WAIT;
 						if (f_walk) f_i <= f_i + 1'b1;
 					end
 				end
@@ -3105,7 +3709,9 @@ endmodule
 
 // 128 lines of 256 bits, written by 16-bit lanes, read a clock after the address: the Z cache's data. A line read in the clock some of
 // its lanes are written gives the old ones ("OLD_DATA", as the bench's model and te_lram8: with "DONT_CARE" the M10K may return anything
-// for the whole line, the lanes not written too; a pixel's Z read beside an earlier pixel's write in the same 16-pixel line does that)
+// for the whole line, the lanes not written too; a pixel's Z read beside an earlier pixel's write in the same 16-pixel line does that).
+// Each lane's valid bit (te_zc) is written with it (wv) and read with it (rv): on the FPGA in each byte's spare bits, 10-bit bytes (the
+// M10K's 40-bit words, four bytes of 10: as many blocks as 256 bits in 32-bit words)
 module te_lram #(
 	parameter int AW = 7
 ) (
@@ -3113,25 +3719,37 @@ module te_lram #(
 	input  logic [15:0]  le,
 	input  logic [AW-1:0] wa,
 	input  logic [255:0] wd,
+	input  logic         wv,
 	input  logic [AW-1:0] ra,
-	output logic [255:0] rd
+	output logic [255:0] rd,
+	output logic [15:0]  rv
 );
 `ifdef VERILATOR
 	logic [255:0] mem [0:(1 << AW) - 1];
+	logic [15:0]  vm [0:(1 << AW) - 1];
 	always_ff @(posedge clk)
 	begin
-		for (int i = 0; i < 16; i++) if (le[i]) mem[wa][16 * i +: 16] <= wd[16 * i +: 16];
+		for (int i = 0; i < 16; i++) if (le[i]) begin mem[wa][16 * i +: 16] <= wd[16 * i +: 16]; vm[wa][i] <= wv; end
 		rd <= mem[ra];
+		rv <= vm[ra];
 	end
 `else
 	wire  [31:0] be;
+	wire  [319:0] w10, r10;
 	genvar i;
-	generate for (i = 0; i < 16; i++) begin : g_be assign be[2 * i +: 2] = {2{le[i]}}; end endgenerate
+	generate for (i = 0; i < 16; i++)
+	begin : g_be
+		assign be[2 * i +: 2] = {2{le[i]}};
+		assign w10[20 * i +: 20] = {1'b0, wv, wd[16 * i + 8 +: 8], 1'b0, wv, wd[16 * i +: 8]};
+		assign rd[16 * i +: 16] = {r10[20 * i + 10 +: 8], r10[20 * i +: 8]};
+		assign rv[i] = r10[20 * i + 8];
+	end
+	endgenerate
 	altsyncram #(
-		.operation_mode("DUAL_PORT"), .width_a(256), .widthad_a(AW), .numwords_a(1 << AW), .width_b(256), .widthad_b(AW), .numwords_b(1 << AW),
-		.width_byteena_a(32), .byte_size(8), .address_reg_b("CLOCK0"), .outdata_reg_b("UNREGISTERED"), .ram_block_type("M10K"),
+		.operation_mode("DUAL_PORT"), .width_a(320), .widthad_a(AW), .numwords_a(1 << AW), .width_b(320), .widthad_b(AW), .numwords_b(1 << AW),
+		.width_byteena_a(32), .byte_size(10), .address_reg_b("CLOCK0"), .outdata_reg_b("UNREGISTERED"), .ram_block_type("M10K"),
 		.read_during_write_mode_mixed_ports("OLD_DATA"), .power_up_uninitialized("FALSE")
-	) ram (.clock0(clk), .wren_a(|le), .byteena_a(be), .address_a(wa), .data_a(wd), .address_b(ra), .q_b(rd));
+	) ram (.clock0(clk), .wren_a(|le), .byteena_a(be), .address_a(wa), .data_a(w10), .address_b(ra), .q_b(r10));
 `endif
 endmodule
 
@@ -3315,9 +3933,21 @@ module te_fetch (
 			d1_bt = 8'(d1_tx) & mk; d1_tx = d1_tx >> texp_c;
 			d1_gt = 8'(d1_tx) & mk; d1_tx = d1_tx >> texp_c;
 			d1_rt = 8'(d1_tx) & mk; d1_tx = d1_tx >> texp_c;
+			// a 5,5,5 literal colour is expanded to 8,8,8: up three places, its top three bits below (BDA specification, Triangle
+			// Engine, "16-Bit Expansion": Rexp = (Rtxt << 3) | (Rtxt >> 2)). Without it a 16-bit literal texture came out at an eighth
+			// of its brightness: IMSA's screensaver, which loads pieces of a picture buffer as textures, was black
+			if (texp_c == 4'd5)
+			begin
+				d1_bt = {d1_bt[4:0], d1_bt[4:2]};
+				d1_gt = {d1_gt[4:0], d1_gt[4:2]};
+				d1_rt = {d1_rt[4:0], d1_rt[4:2]};
+			end
 		end
 		d1_idx = 8'h0;
-		if (texp_col)
+		// (an index only in an indexed texel: the bit is "colour present" for a literal one, whose alpha and SSB follow its colour
+		// at once: BDA specification, Triangle Engine, TxtExpForm; before, an index was skipped after a literal colour too and a
+		// literal texel's alpha and SSB came out 0)
+		if (texp_col && !texp_lit)
 		begin
 			d1_idx = 8'(d1_tx) & 8'((9'd1 << texp_c) - 9'd1);
 			d1_tx = d1_tx >> texp_c;
@@ -3381,6 +4011,23 @@ module te_fetch (
 			p_ra <= pip_c[7:0] + d1_idx;
 			d3_r <= d2_r; d3_g <= d2_g; d3_b <= d2_b; d3_at <= d2_at; d3_st <= d2_st;
 		end
+endmodule
+
+// a small memory in the logic's own (MLAB), read in the clock of its address
+module te_mlab #(
+	parameter int W = 64,
+	parameter int AW = 3
+) (
+	input  logic          clk,
+	input  logic          we,
+	input  logic [AW-1:0] wa,
+	input  logic [W-1:0]  wd,
+	input  logic [AW-1:0] ra,
+	output logic [W-1:0]  rd
+);
+	(* ramstyle = "MLAB, no_rw_check" *) logic [W-1:0] mem [0:(1 << AW) - 1];
+	always_ff @(posedge clk) if (we) mem[wa] <= wd;
+	assign rd = mem[ra];
 endmodule
 
 // a memory with a read enable: a stalled stage keeps what it read
