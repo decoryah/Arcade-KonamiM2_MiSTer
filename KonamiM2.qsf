@@ -125,6 +125,13 @@ set_global_assignment -name VERILOG_MACRO "DSPP_FAST=1"
 #set_global_assignment -name VERILOG_MACRO "CRT_VTOTAL=416"
 #set_global_assignment -name SEED 5
 
+# Tobe! Polystars' build: the default build without the gun games' sub board (NO_GUN_BOARD: no guns, no crosshairs or gun settings,
+# no YMZ280B), as its board has neither (MAME 0.289's konamim2.cpp: polystar() adds no YMZ280B and has no gun inputs). Its Z
+# buffer, caches and register files are the default build's. Its RBF goes in _Arcade/cores as KonamiM2Polystars_<date>.rbf, the
+# name its MRA asks for. Seed 5
+#set_global_assignment -name VERILOG_MACRO "NO_GUN_BOARD=1"
+#set_global_assignment -name SEED 5
+
 # disable bilinear filtering when downscaling
 set_global_assignment -name VERILOG_MACRO "MISTER_DOWNSCALE_NN=1"
 

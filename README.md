@@ -6,6 +6,7 @@ Night** (`hellngt`) and **Total Vice** (`totlvice`), the fighting game **Battle 
 Eleven '98** (`heatof11`): two PowerPC 602s at 66.67 MHz, the BDA (memory controller, triangle engine, video, audio DSP), the CDE (the
 CD drive's ATAPI bus) and Konami's I/O, with each game's program and data on a CD; for the gun games also their YMZ280B sample chip and
 the light guns. Hell Night, Battle Tryst and Heat of Eleven each have their own build, with the Z buffer in the SDRAM board's memory.
+Tobe! Polystars has its own build too, without the gun games' sub board; it needs no SDRAM board.
 Written from MAME 0.289's driver and its `3dom2.cpp` / `3dom2_te.cpp` devices, with MAME as the reference; the platform layer and the
 way each block is checked follow the owner's Gaelco 3D core, and the SDRAM builds' Z buffer is based on it.
 
@@ -68,7 +69,7 @@ Built with Quartus 17.0, each core's timing met on every clock (the slack on the
 
 | Game | Set | On this core |
 |---|---|---|
-| Tobe! Polystars (ver JAA, 1997) | `polystar` | plays, at full speed |
+| Tobe! Polystars (ver JAA, 1997) | `polystar` | plays, at full speed; its own build (`KonamiM2Polystars`) |
 | Evil Night (ver UBA, 1998) | `evilngt` | plays: light guns, up to three players |
 | Total Vice (ver EBA, 1997) | `totlvice` | plays: light guns, up to two players |
 | Hell Night (ver EAA, 1998) | `hellngt` | plays: light guns, up to three players, on the arcade monitor's 512 x 384; its own build (`KonamiM2HellNight`), needs the SDRAM board |
@@ -82,7 +83,7 @@ Built with Quartus 17.0, each core's timing met on every clock (the slack on the
 
    | On the SD card | What |
    |---|---|
-   | `_Arcade/cores/` | the four cores |
+   | `_Arcade/cores/` | the five cores |
    | `_Arcade/` | the six MRAs |
    | `m2mpegd/`, `Scripts/m2mpegd_autostart_on.sh`, `Scripts/m2mpegd_autostart_off.sh` | Battle Tryst's movies' decoder (Battle Tryst's movies, below) |
 
@@ -90,7 +91,8 @@ Built with Quartus 17.0, each core's timing met on every clock (the slack on the
 
    | Core | MRAs | Needs |
    |---|---|---|
-   | `KonamiM2_<date>.rbf` | Tobe! Polystars, Evil Night, Total Vice | |
+   | `KonamiM2_<date>.rbf` | Evil Night, Total Vice | |
+   | `KonamiM2Polystars_<date>.rbf` | Tobe! Polystars | |
    | `KonamiM2HellNight_<date>.rbf` | Hell Night | the SDRAM board |
    | `KonamiM2Tryst_<date>.rbf` | Battle Tryst | the SDRAM board |
    | `KonamiM2Heat_<date>.rbf` | Heat of Eleven '98 | the SDRAM board |
@@ -355,10 +357,10 @@ skipped.
 
 Quartus Prime Lite 17.0: open `KonamiM2.qpf` and compile; the RBF is `output_files/KonamiM2.rbf`.
 
-Or from the command line, with `quartus_sh` on the PATH: `python3 tools/build.py [default|hellngt|tryst|heat]` compiles the
-default build, Hell Night's, Battle Tryst's or Heat of Eleven's (the qsf's lines for it, its seed) in a copy under `build/`, and puts
-the RBF in `releases/` as `KonamiM2_<date>.rbf`, `KonamiM2HellNight_<date>.rbf`, `KonamiM2Tryst_<date>.rbf` or
-`KonamiM2Heat_<date>.rbf` (the names the MRAs ask for),
+Or from the command line, with `quartus_sh` on the PATH: `python3 tools/build.py [default|polystar|hellngt|tryst|heat]` compiles
+the default build, Tobe! Polystars', Hell Night's, Battle Tryst's or Heat of Eleven's (the qsf's lines for it, its seed) in a copy
+under `build/`, and puts the RBF in `releases/` as `KonamiM2_<date>.rbf`, `KonamiM2Polystars_<date>.rbf`,
+`KonamiM2HellNight_<date>.rbf`, `KonamiM2Tryst_<date>.rbf` or `KonamiM2Heat_<date>.rbf` (the names the MRAs ask for),
 with its fitter and timing summaries, if it meets timing on every clock. `tools/package.py` puts the games' builds of the
 release's date in its zip, with their MRAs and the movies' decoder (`hps/m2mpegd/build/`).
 
