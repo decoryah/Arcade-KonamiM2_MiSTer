@@ -106,26 +106,6 @@ module m2_te (
 	output logic        sd_dq_oe,
 	input  logic [15:0] sd_dq_i,
 `endif
-`ifdef TE_WATCH
-	// (a debug build's: what the engine was doing when the OS reset it. The OS's TE driver resets it (TEMasterMode's RSET, bit 0)
-	// after its one-second timeout and after an instruction the TE doesn't have. w_n counts the writes that set the bit (InitTE
-	// makes two a reset); w_first / w_last are the state at the first and the latest of them that found the engine not idle:
-	// {st[6:0], l_end, l_mid, l_ret, start_p, run_stop, w_on, p_any, gc_icntl[5:0], vf_i[3:0], rcnt[7:0], gc_ist[15:0],
-	//  2'b00, gc_irp[29:0], 2'b00, gc_iwp[29:0], vn[15:0]} = 128 bits)
-	output logic [15:0] w_n,
-	output logic [127:0] w_first,
-	output logic [127:0] w_last,
-	// (and what the list control did in the period that ended at the last w_tick, a pulse the debug unit gives, once a second say:
-	// w2 = {the longest run of clocks an IO was open (from STRT / RSTRT to its stop's interrupt) [31:0],
-	//       the longest the TE was suspended between instructions, I_STOP with l_end, an IO open [31:0],
-	//       the longest it was suspended inside one, I_WAIT [31:0],
-	//       the longest it was in any other state with an IO open (drawing, or stuck) [31:0], and the state that run ended in [6:0], 1'b0,
-	//       clocks stopped with an IO open and no interrupt raised for it (I_STOP, not l_end: must be 0) [23:0],
-	//       instructions it doesn't have (ist bit 13) [7:0], list ends (bit 10: suspends and stops) [15:0], stops' interrupts (bit 9) [15:0]}
-	//  = 200 bits. Each count stops at its largest value)
-	input  logic        w_tick,
-	output logic [199:0] w2,
-`endif
 
 	output logic        busy
 );
@@ -375,13 +355,7 @@ module m2_te (
 	wire  [19:0] zk_d = zk_ln - db_zbase[24:5];
 	te_ram #(.W(1), .AW(15)) zk_z (.clk, .we(zk_we), .wa(zk_wa), .wd(zk_wd), .re(1'b1), .ra(zk_d[14:0]), .rd(zk_q));
 	always_ff @(posedge clk) zk_inq <= zk_d[19:15] == 5'd0;
-`ifdef TE_NO_FASTCLEAR
-	// (an experiment's build: no line is ever left to the map, every cleared line goes to the SDRAM; to tell on a board whether a
-	// fault comes from the fast clear)
-	assign zk_hit = 1'b0;
-`else
 	assign zk_hit = zk_q && zk_inq && !zk_walk;
-`endif
 
 	// a clearing list's line, the colour cache's four words of it: its bit looked at, then the bit set, or the line to the queue when the Z
 	// cache isn't putting one there
@@ -398,13 +372,8 @@ module m2_te (
 		sk_one = sk_be == 32'hffffffff;
 		for (int i = 1; i < 16; i++) if (sk_d[16 * i +: 16] != sk_d[15:0]) sk_one = 1'b0;
 	end
-`ifdef TE_NO_FASTCLEAR
-	wire         sk_fast = 1'b0;
-	wire         sk_old = 1'b0;
-`else
 	wire         sk_fast = sk_one && sk_in && !zk_walk && (!zk_cv || sk_d[15:0] == zk_c);
 	wire         sk_old = zk_sq && sk_in && !zk_walk;  // (the line's the value: what isn't written here is that)
-`endif
 	logic [255:0] sk_m;
 	always_comb for (int i = 0; i < 32; i++) sk_m[8 * i +: 8] = sk_be[i] ? sk_d[8 * i +: 8] : i[0] ? zk_c[15:8] : zk_c[7:0];
 	wire         sk_go = sk_full && !sk_look && !zc_we && (sk_fast || !zl_wfull);
@@ -1318,11 +1287,7 @@ module m2_te (
 	logic [15:0] w_sh1;
 	logic        w_z1, w_z2, w_z3;
 	logic [23:0] w_m1;
-`ifdef TE_RCP_ONECUT
-	logic [24:0] w_m2x;                 // (2 - m x0 whole)
-`else
 	logic [20:0] w_m2;                  // (2 - m x0 cut to 20 fraction bits)
-`endif
 	logic [20:0] w_inv;
 	logic [15:0] u_c [0:5];
 	logic [15:0] v_c [0:5];
@@ -1470,7 +1435,7 @@ module m2_te (
 	logic [9:1]  wk;                    // these stages hold a pixel the walker stepped to, kept or not: in a row, the next pixel along the span
 	logic [9:1]  wf;                    // and it's its span's first: a stall as a span starts leaves no gap between it and the last span's, and
 	                                    // that span may be two rows up, past a row with none (a thin triangle's), so a row's low bit can't tell
-	logic        wk_first;              // (the walker's next pixel is its span's first; not TE_WATCH's w_first)
+	logic        wk_first;              // (the walker's next pixel is its span's first)
 	assign       sp_wait = serial_sp && wk_first && p_any;   // (a span's first pixel waits for the last span's writes: coh=sp, below)
 	// The level and weight (and min or mag) by the chip's rule (texa / texa2, below): U and V cut to 1/16 texel; the pixels in
 	// pairs from the span's first pixel in walk order, both taking the pair's D; a lone last pixel the previous pair's D,
@@ -1609,20 +1574,14 @@ module m2_te (
 			// included, 128..255); m15 = m truncated to 1.15; y = 2 - m15 x0 (exact, 2^-23) cut to 20 fraction bits; x1 = floor(x0 y 2^20)
 			// / 2^20 (FZ-35S RESULTS_17.md section 1: the perspective rows 40,789 / 40,792 outside the readout's texel seam, against 40,416
 			// with y whole; the constant-1/w captures pr / pr2 / pd set 5 can't tell the two apart).
-			// TE_RCP_ONECUT: y whole, only x1 cut (the form tried first)
 			w_fg <= 9'(nr_rom(w_shf[22:16])) + 9'd128;
 			w_z1 <= w_shf == 24'd0;
 			w_sh1 <= w_shf[23:8];                                        // (m15, 1.15)
 			w_m1 <= 24'(w_fg[7:0]) * 24'(w_sh1);                         // m15 x0 exact, 2^-23 (x0 = w_fg / 256)
 			w_fg2 <= w_fg; w_z2 <= w_z1;
 			w_fg3 <= w_fg2; w_z3 <= w_z2;
-`ifdef TE_RCP_ONECUT
-			w_m2x <= 25'h1000000 - 25'(w_m1);                            // 2 - m x0, 2^-23, whole
-			w_inv <= w_z3 ? 21'd0 : 21'((33'(w_fg3[7:0]) * 33'(w_m2x)) >> 11);  // x1, cut to 2^-20
-`else
 			w_m2 <= 21'((25'h1000000 - 25'(w_m1)) >> 3);                // y = 2 - m15 x0, floor to 2^-20
 			w_inv <= w_z3 ? 21'd0 : 21'((29'(w_fg3[7:0]) * 29'(w_m2)) >> 8);   // x1 = floor(x0 y 2^20), 2^-20
-`endif
 			u_r <= 37'(u_c[4]) * 37'(w_inv);
 			v_r <= 37'(v_c[4]) * 37'(w_inv);
 			// (one coordinate a pixel at 1/64 texel, perspective or not)
@@ -2457,71 +2416,6 @@ module m2_te (
 	// (not only at IWP: IMSA's clearing list ends at a pause instruction, and the caches took another 1,162 clocks in the bench)
 	assign       irp_early = st != I_STOP && st != I_WAIT;
 	wire         fl_done = st == I_FLUSH && !c_flush && c_fdone && z_fdone;   // the caches' flush ends in this clock
-`ifdef TE_WATCH
-	wire  [127:0] w_now = {7'(st), l_end, l_mid, l_ret, start_p, run_stop, w_on, p_any, gc_icntl, vf_i, rcnt, gc_ist[15:0],
-	                       2'b00, gc_irp[29:0], 2'b00, gc_iwp[29:0], vn};
-	wire  [31:0] w_mm = md(gc_master, r_d, r_mode);
-	wire         w_hit = r_we && r_unit == 3'd0 && r_reg == 9'd0 && w_mm[0] && !gc_master[0];
-	wire         w_act = st != I_STOP || l_end;      // (not idle: the resets at boot and between programs find it idle)
-	always_ff @(posedge clk)
-		if (rst) begin w_n <= 16'd0; w_first <= 128'd0; w_last <= 128'd0; end
-		else if (w_hit)
-		begin
-			if (w_n != 16'hffff) w_n <= w_n + 16'd1;
-			if (w_act && w_first == 128'd0) w_first <= w_now;
-			if (w_act) w_last <= w_now;
-		end
-
-	logic        w_open;
-	logic [31:0] wr_open, wr_susp, wr_wait, wr_busy;      // the runs going on
-	logic [31:0] wm_open, wm_susp, wm_wait, wm_busy;      // the period's longest
-	logic [6:0]  wm_st;
-	logic [23:0] wc_bad;
-	logic [7:0]  wc_ill;
-	logic [15:0] wc_end, wc_int;
-	wire         w_start = r_we && r_unit == 3'd0 && r_reg == 9'd3 && (ic_new[5] || ic_new[4]);
-	wire         w_susp = w_open && st == I_STOP && l_end;
-	wire         w_wait = st == I_WAIT;
-	wire         w_busy = w_open && st != I_STOP && st != I_WAIT;
-	function automatic logic [31:0] w_inc(input logic [31:0] v);
-		return v == 32'hffffffff ? v : v + 32'd1;
-	endfunction
-	always_ff @(posedge clk)
-		if (rst)
-		begin
-			w_open <= 1'b0; w2 <= 200'd0;
-			wr_open <= 32'd0; wr_susp <= 32'd0; wr_wait <= 32'd0; wr_busy <= 32'd0;
-			wm_open <= 32'd0; wm_susp <= 32'd0; wm_wait <= 32'd0; wm_busy <= 32'd0; wm_st <= 7'd0;
-			wc_bad <= 24'd0; wc_ill <= 8'd0; wc_end <= 16'd0; wc_int <= 16'd0;
-		end
-		else
-		begin
-			if (w_start) w_open <= 1'b1;
-			else if (ist_set[9]) w_open <= 1'b0;
-			wr_open <= w_open ? w_inc(wr_open) : 32'd0;
-			wr_susp <= w_susp ? w_inc(wr_susp) : 32'd0;
-			wr_wait <= w_wait ? w_inc(wr_wait) : 32'd0;
-			wr_busy <= w_busy ? w_inc(wr_busy) : 32'd0;
-			if (w_tick)
-			begin
-				w2 <= {wm_open, wm_susp, wm_wait, wm_busy, wm_st, 1'b0, wc_bad, wc_ill, wc_end, wc_int};
-				// (a run going on over the tick counts on into the next period)
-				wm_open <= wr_open; wm_susp <= wr_susp; wm_wait <= wr_wait; wm_busy <= wr_busy; wm_st <= 7'(st);
-				wc_bad <= 24'd0; wc_ill <= 8'd0; wc_end <= 16'd0; wc_int <= 16'd0;
-			end
-			else
-			begin
-				if (wr_open > wm_open) wm_open <= wr_open;
-				if (wr_susp > wm_susp) wm_susp <= wr_susp;
-				if (wr_wait > wm_wait) wm_wait <= wr_wait;
-				if (wr_busy > wm_busy) begin wm_busy <= wr_busy; wm_st <= 7'(st); end
-				if (w_open && !ist_set[9] && st == I_STOP && !l_end && wc_bad != 24'hffffff) wc_bad <= wc_bad + 24'd1;
-				if (ist_set[13] && wc_ill != 8'hff) wc_ill <= wc_ill + 8'd1;
-				if (ist_set[10] && wc_end != 16'hffff) wc_end <= wc_end + 16'd1;
-				if (ist_set[9] && wc_int != 16'hffff) wc_int <= wc_int + 16'd1;
-			end
-		end
-`endif
 	wire  [31:0] iwp_new = md(gc_iwp, r_d, r_mode);
 	logic [13:0] mm_dst;
 	logic        mm_pip;

@@ -40,18 +40,6 @@ HEAD = r'''// m2_dspp_fast: the BDA's audio DSP with an execution core that take
 //   - a branch, or BAC, waits until every instruction before it has executed (the flags and the accumulator are then the last one's);
 //   - after an instruction that writes the PC, a frame or AUDLOCK, or that names one of those places, the front end waits until all is done.
 `default_nettype none
-// DSPP_SMALL: a development build's DSP with 16 channels, no SQXD, no DMA out of a FIFO (not the chip: for room only, never a release)
-`undef DSPP_WIDE
-`ifndef DSPP_SMALL
-`define DSPP_WIDE
-`endif
-// DSPP_PLAIN: the console's 32 channels (IMSA's movies need them to play at all) without SQXD and DMA out of a FIFO
-`undef DSPP_EXTRA
-`ifdef DSPP_PLAIN
-`define DSPP_EXTRA 1'b0
-`else
-`define DSPP_EXTRA 1'b1
-`endif
 module m2_dspp_fast #(
 	parameter logic FROZEN = 1'b0,      // FROZEN: the counter and the noise stay put (the bench)
 	parameter int   NSETS = 3           // 2 to 4
@@ -636,24 +624,24 @@ FF_RESET = r'''
 
 def main():
     out = HEAD
-    out += part(25, 50, 'input  logic        clk', ');')
-    out += part(51, 135, '// ---- memories', '')
+    out += part(11, 36, 'input  logic        clk', ');')
+    out += part(37, 115, '// ---- memories', '')
     out += DECL
-    out += part(197, 199, 'function automatic logic [9:0] reg_a', 'endfunction') + '\n'
-    out += part(201, 233, '// the place being read', 'wire         ra_needs_f') + '\n'
-    out += part(235, 255, '// the branches', 'end') + '\n'
-    out += part(257, 306, '// the ALU', 'end') + '\n'
-    out += part(308, 324, '// the barrel', 'endfunction') + '\n'
-    out += part(339, 341, 'wire         hw = we && h_data', 'wire [15:0]  w_v')
+    out += part(177, 179, 'function automatic logic [9:0] reg_a', 'endfunction') + '\n'
+    out += part(181, 209, '// the place being read', 'wire         ra_needs_f') + '\n'
+    out += part(211, 231, '// the branches', 'end') + '\n'
+    out += part(233, 282, '// the ALU', 'end') + '\n'
+    out += part(284, 300, '// the barrel', 'endfunction') + '\n'
+    out += part(315, 317, 'wire         hw = we && h_data', 'wire [15:0]  w_v')
     out += WIRES
-    out += part(343, 359, 'wire         w_do', 'wire         dev_reset')
+    out += part(319, 331, 'wire         w_do', 'wire         dev_reset')
     out += CORE
-    out += part(696, 812, '// ---- DMA', 'end') + '\n'
+    out += part(668, 780, '// ---- DMA', 'end') + '\n'
     out += FF_HEAD
-    out += part(847, 1004, 'if (osc_we)', 'endcase')
+    out += part(815, 970, 'if (osc_we)', 'endcase')
     out += FF_RESET
-    out += part(1013, 1025, 'if (rst)', 'end')
-    out += part(1026, 1079, '', 'endmodule')
+    out += part(979, 991, 'if (rst)', 'end')
+    out += part(992, 1038, '', 'endmodule')
     out = out.rstrip('\n') + '\n'
     open(NEW, 'w', newline='').write(out.replace('\n', '\r\n'))
     print('wrote %s: %d lines' % (NEW, out.count('\n')))

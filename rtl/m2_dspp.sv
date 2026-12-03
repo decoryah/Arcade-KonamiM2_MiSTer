@@ -7,20 +7,6 @@
 //
 // The host's reads are ready a clock after the address: pre_a is the address of the access coming up, a the access itself.
 `default_nettype none
-// DSPP_SMALL: a development build's DSP with 16 channels, no SQXD, no DMA out of a FIFO (not the chip: for room only, never a release)
-`undef DSPP_WIDE
-`ifndef DSPP_SMALL
-`define DSPP_WIDE
-`endif
-//
-//
-// DSPP_PLAIN: the console's 32 channels (IMSA's movies need them to play at all) without SQXD and DMA out of a FIFO
-`undef DSPP_EXTRA
-`ifdef DSPP_PLAIN
-`define DSPP_EXTRA 1'b0
-`else
-`define DSPP_EXTRA 1'b1
-`endif
 module m2_dspp #(parameter logic FROZEN = 1'b0) (   // FROZEN: the counter and the noise stay put (the bench)
 	input  logic        clk,
 	input  logic        rst,
@@ -49,15 +35,9 @@ module m2_dspp #(parameter logic FROZEN = 1'b0) (   // FROZEN: the counter and t
 	output logic [15:0] dac_r
 );
 	// ---- memories: code and data have a copy for the host's reads -------------------------------------------------------
-`ifdef DSPP_WIDE
 	localparam int NCH = 32, CB = 5;    // the channels, and the bits of a channel's number
-	localparam bit SQXD = `DSPP_EXTRA;         // SQXD samples (IMSA's engine sounds)
-	localparam bit ODMA = `DSPP_EXTRA;         // DMA out of a FIFO (IMSA: 2.8 M samples in its census run)
-`else
-	localparam int NCH = 16, CB = 4;
-	localparam bit SQXD = 1'b0;
-	localparam bit ODMA = 1'b0;
-`endif
+	localparam bit SQXD = 1'b1;                // SQXD samples (IMSA's engine sounds)
+	localparam bit ODMA = 1'b1;                // DMA out of a FIFO (IMSA: 2.8 M samples in its census run)
 	logic [9:0]  pc, pc_n, ra, ra_n;
 	logic [15:0] c_q, d_q, hc_q, hd_q, c_r, d_r;
 	logic        d_we;
@@ -199,11 +179,7 @@ module m2_dspp #(parameter logic FROZEN = 1'b0) (   // FROZEN: the counter and t
 	endfunction
 
 	// the place being read, the special ones
-`ifdef DSPP_WIDE
 	wire         ra_fifo = ra[9:8] == 2'b11 && ra[2:0] < 3'd6;
-`else
-	wire         ra_fifo = ra[9:7] == 3'b110;
-`endif
 	wire [CB-1:0] ra_ch = ra[CB+2:3];
 	wire [3:0]   ra_depth = depth[ra_ch];
 	wire [2:0]   ra_dspi = dspi[ra_ch];
@@ -345,11 +321,7 @@ module m2_dspp #(parameter logic FROZEN = 1'b0) (   // FROZEN: the counter and t
 	assign d_wa = w_a;
 	assign d_wd = w_v;
 	wire [CB-1:0] wa_ch = wa[CB+2:3];
-`ifdef DSPP_WIDE
 	wire         wa_fifo = wa[9:8] == 2'b11 && wa[2:0] < 3'd6;
-`else
-	wire         wa_fifo = wa[9:7] == 3'b110;
-`endif
 	wire [16:0]  osc_sum = {1'b0, osc_phase} + {1'b0, wv};
 	wire [3:0]   osc_want = 4'(osc_sum[16:15]);
 	wire [3:0]   wa_depth = depth[wa_ch];
@@ -710,11 +682,7 @@ module m2_dspp #(parameter logic FROZEN = 1'b0) (   // FROZEN: the counter and t
 			if (ch_enable[i] && (ODMA && ch_dir[i] ? depth[i] >= 4'd4 : depth[i] <= 4'd4)) begin pick_v = 1'b1; pick = CB'(i); end
 	end
 	// the host's commit of a channel's address and count takes two clocks, and goes first; the channel's round in hand is then dropped
-`ifdef DSPP_WIDE
 	wire         h_ctl = we && h_dma && a[9:7] == 3'b001;
-`else
-	wire         h_ctl = we && h_dma && a[9:7] == 3'b001 && !a[6];
-`endif
 	wire         h_cmt = h_ctl && wd[31];
 	logic        cmt2;
 	logic [CB+1:0] cmt_a;
@@ -900,12 +868,10 @@ module m2_dspp #(parameter logic FROZEN = 1'b0) (   // FROZEN: the counter and t
 				15'h6004: ch_enable <= ch_enable & ~wd[NCH-1:0];
 				15'h6010: ch_8bit <= ch_8bit | wd[NCH-1:0];
 				15'h6014: ch_8bit <= ch_8bit & ~wd[NCH-1:0];
-`ifdef DSPP_WIDE
 				15'h6018: ch_sqxd <= ch_sqxd | wd[NCH-1:0];
 				15'h601c: ch_sqxd <= ch_sqxd & ~wd[NCH-1:0];
 				15'h6008: ch_dir <= ch_dir | wd[NCH-1:0];
 				15'h600c: ch_dir <= ch_dir & ~wd[NCH-1:0];
-`endif
 				15'h6030:
 					for (int i = 0; i < NCH; i++)
 						if (wd[i]) begin dspi[i] <= 3'd0; depth[i] <= 4'd0; end
@@ -1048,13 +1014,8 @@ module m2_dspp #(parameter logic FROZEN = 1'b0) (   // FROZEN: the counter and t
 		end
 		else if (h_dma)
 		begin
-`ifdef DSPP_WIDE
 			if (a[9:7] == 3'b000) rd = hr_q;
 			else if (a[9:7] == 3'b001) rd = {30'h0, go_forever[a[CB+1:2]], next_valid[a[CB+1:2]]};
-`else
-			if (a[9:7] == 3'b000 && !a[6]) rd = hr_q;
-			else if (a[9:7] == 3'b001 && !a[6]) rd = {30'h0, go_forever[a[CB+1:2]], next_valid[a[CB+1:2]]};
-`endif
 		end
 		else
 			case (h_off)
@@ -1065,10 +1026,8 @@ module m2_dspp #(parameter logic FROZEN = 1'b0) (   // FROZEN: the counter and t
 				15'h4030, 15'h4034: rd = 32'(underover_int);
 				15'h6000, 15'h6004: rd = 32'(ch_enable);
 				15'h6010, 15'h6014: rd = 32'(ch_8bit);
-`ifdef DSPP_WIDE
 				15'h6018, 15'h601c: rd = 32'(ch_sqxd);
 				15'h6008, 15'h600c: rd = 32'(ch_dir);
-`endif
 				15'h6040: rd = 32'(duration);
 				15'h6044: rd = up_time;
 				15'h6070: rd = 32'(gwilling);
