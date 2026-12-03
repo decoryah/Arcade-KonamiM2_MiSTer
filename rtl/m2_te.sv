@@ -755,21 +755,22 @@ module m2_te (
 	always_comb
 	begin
 		logic [47:0] v;
-		logic [23:0] r;
-		logic signed [25:0] s;
+		logic [24:0] r;
+		logic signed [26:0] s;
 		v = 48'd0;
-		r = 24'd0;
-		if (fx_f[30:23] != 8'd0 && fx_sh < 11'sd24 && fx_sh >= -11'sd25)
+		r = 25'd0;
+		// (u/w and v/w to 2^25, 4096 texels: the chip's windows at 2048 and 3072, FZ-35S RESULTS_05.md section 1; the rest to 2^24)
+		if (fx_f[30:23] != 8'd0 && fx_sh < (fx_at == 3'(A_UW) || fx_at == 3'(A_VW) ? 11'sd25 : 11'sd24) && fx_sh >= -11'sd25)
 		begin
 			if (fx_sh >= 0)
 			begin
 				v = 48'({1'b1, fx_f[22:0]}) << fx_sh[4:0];
-				r = v[23:0];
+				r = v[24:0];
 			end
 			else
 			begin
 				v = {1'b1, fx_f[22:0], 24'h0} >> 5'(-fx_sh);
-				r = v[47:24] + 24'(v[23] && (v[24] || v[22:0] != 23'h0));
+				r = 25'(v[47:24]) + 25'(v[23] && (v[24] || v[22:0] != 23'h0));
 			end
 		end
 		s = fx_f[31] ? -$signed({2'b00, r}) : $signed({2'b00, r});
@@ -813,6 +814,24 @@ module m2_te (
 		if (v < 0) return '0;
 		if (v > 27'sh0ffffff) return 27'sh0ffffff;
 		return v;
+	endfunction
+	// u/w and v/w past 1024 texels (FZ-35S, serialhw RESULTS_02.md section 2, RESULTS_05-09): one saturating
+	// register a coordinate, relative to the 1024-texel window (in the set-up's units, u/w x 8^r: 1024 / 8^r of u/w, RESULTS_09) of the
+	// triangle's first vertex (v1 after the sort: the top one; with a flat top the top vertex the edge down to the bottom one starts
+	// from, as the chip's, all six orders), which feeds the level path, the texel's address and the divide's numerator alike (RESULTS_06:
+	// the affine address clamps too). So the walk starts from v1's u/w, v/w less their window (their low 23 bits: wst, at E_START), and
+	// each step down the edges and along the span saturates at 0 and 2^23 - 1 as it always did. A vertex below 0 starts at its
+	// magnitude and steps by the true slope: the vertex values come in sign and magnitude, the sign dropped (FZ-35S RESULTS_11.md,
+	// xn_01: 1,528 / 1,529; the signed start 862). (Battle Tryst's tryst75 and trystsel44 have such triangles: v/w at v1 below 0 at
+	// r 1.) TE_UVCLAMP: v1's value as it is, as before
+	function automatic val_t wst(input val_t v);
+`ifdef TE_UVCLAMP
+		return v;
+`else
+		val_t mg;
+		mg = v < 0 ? -v : v;
+		return val_t'({4'b0000, mg[22:0]});
+`endif
 	endfunction
 	function automatic val_t clampe(input int i, input val_t v);
 		return i < 4 ? clamp19(v) : i == A_W ? clamp24(v) : clamp23(v);
@@ -967,7 +986,11 @@ module m2_te (
 	logic [15:0] w_sh1;
 	logic        w_z1, w_z2, w_z3;
 	logic [23:0] w_m1;
-	logic [20:0] w_m2;
+`ifdef TE_RCP_ONECUT
+	logic [24:0] w_m2x;                 // (2 - m x0 whole)
+`else
+	logic [20:0] w_m2;                  // (2 - m x0 cut to 20 fraction bits)
+`endif
 	logic [20:0] w_inv;
 	logic [15:0] u_c [0:5];
 	logic [15:0] v_c [0:5];
@@ -1028,27 +1051,42 @@ module m2_te (
 	wire  [2:0]  t_fld = t_inr ? tm_addr[9:7] : t_min ? tm_addr[12:10] : tm_addr[6:4];
 	wire         t_bil = t_fld[1];
 `ifdef TE_MIPMAP
-	// Two levels blended by blend = (RO >> LOD) - 1 in six bits. Here for point-sampled levels (the linear filter): the pixel takes two
-	// clocks, its level's texel then the next level's. A bilinear one (quasi-trilinear) is drawn without the blend so far. (t_bl is 0
-	// past the coarsest level: no blend there.)
+	// Two levels blended by blend = (RO >> LOD) - 1 in six bits: A, this pixel's level, and B, the next. Between levels the region's field
+	// says (bit 0 blends, bit 1 bilinear at the nearer level: quasi-trilinear). Past the coarsest level (t_pc: every pixel at LODMAX 0,
+	// magnified ones too) the min field's bit 0 blends A toward B = X: the normal sample path again for level (LODMAX + 1) mod 4,
+	// through its own base, at u, v >> that level, its rows 8 x the coarsest level's width apart, with no clamp of its own (LODMAX 3:
+	// level 0, its own wrap), and the region's own filter for both (minified the min field's, magnified the mag field's; bilinear with
+	// no offset, rounded as the main sample) (FZ-35S RESULTS_11.md section 2, the 32 lodc captures: point 1,328 / 1,344, bilinear 1,248 /
+	// 1,248; qtrihw v7, v8 B; RESULTS_01.md 2a). The same sample and blend stage as between levels, run again: two point samples the
+	// linear pixel (two clocks), one bilinear and one point the quasi-trilinear one (four; between levels only), two bilinear three
+	// passes (six, t_bb: the first pass's result comes round again two clocks later, beside the second's, through the feedback the
+	// quasi-trilinear pixel has).
 	logic [5:0]  t_bl;
-	wire         t_lin = t_fld[0] && lodmax != 2'd0 && t_bl != 6'd0 && !t_bil;
+	logic        t_pc;
+	wire  [2:0]  t_mnf = tm_addr[12:10];
+	wire         t_nf = !t_bl[5];        // (the nearer level is the finer)
+	wire         t_two = t_bl != 6'd0 && (t_pc ? t_mnf[0] : t_fld[0]);
+	wire         t_ba = t_pc ? t_bil : t_bil && t_nf, t_bb_ = t_pc ? t_bil : t_bil && !t_nf;   // (A bilinear, B bilinear)
+	wire         t_lin = t_two && !t_ba && !t_bb_;
 `ifdef TE_QTRI
 	// Quasi-trilinear (a field 3 with a blend): a bilinear sample at the nearer level (the finer while w < 32), rounded to 8 bits, blended
 	// with the floor texel of the other level (FZ-35S, qtrihw v2: 14,538 / 14,538 values; Bulldog ASIC Specification
 	// table 6.8.2, 6.8.6.4.4's feedback path). The bilinear stage does both, as the chip's does: four texels in two clocks, the other
 	// level's texel the fourth clock (tk 3; tk 2 asks for nothing that's used), the bilinear result fed back into the stage's U inputs as
 	// a linear blend's finer or coarser operand (bk_fb, bk_sw). Four clocks a pixel (the chip: three, BDA table 6.8.2's 0.33 a tick).
-	wire         t_qt = t_fld[0] && t_bil && lodmax != 2'd0 && t_bl != 6'd0;
-	wire         t_nf = !t_bl[5];       // (the nearer level is the finer)
+	wire         t_qt = t_two && (t_ba ^ t_bb_);
+	wire         t_qa = t_ba;            // (the quasi-trilinear pixel's bilinear sample is A's)
+	wire         t_bb = t_two && t_ba && t_bb_;
 `else
 	wire         t_qt = 1'b0;
+	wire         t_bb = 1'b0;
 `endif
 `else
 	assign       t_inr = 1'b0;
 	wire  [5:0]  t_bl = 6'd0;
 	wire         t_lin = 1'b0;
 	wire         t_qt = 1'b0;
+	wire         t_bb = 1'b0;
 `endif
 	wire         t_look = tm_addr[13] && !m_dtext;
 	wire         blen = db_user[6] && !m_dblend;
@@ -1089,7 +1127,15 @@ module m2_te (
 	logic [9:1]  wp;
 	logic [14:0] pd;                    // the last pair's D (1/16 texel)
 	logic [15:0] t0_u, t0_v, t1_u, t1_v;    // 10.6 (the texels are looked up with 10.4)
-	wire  [14:0] t_du = {1'b0, t0_u[15:2]} - {1'b0, t1_u[15:2]}, t_dv = {1'b0, t0_v[15:2]} - {1'b0, t1_v[15:2]};
+`ifndef TE_MIPMAP
+`ifndef TE_DIV_PIXEL
+	logic [15:0] tp_u, tp_v;            // (the builds without mip-maps: the pixel before t1's, at 1/64, for the pair divide)
+`endif
+`endif
+	// (the level path's U and V, 10.4: the clamped coordinate, in the triangle's window, 0 to 16383: RULE 1, L = clamp(16 u - B, 0, 16383))
+	wire  [13:0] t0_lu = t0_u[15:2], t0_lv = t0_v[15:2];
+	wire  [13:0] t1_lu = t1_u[15:2], t1_lv = t1_v[15:2];
+	wire  [14:0] t_du = {1'b0, t0_lu} - {1'b0, t1_lu}, t_dv = {1'b0, t0_lv} - {1'b0, t1_lv};
 `ifdef TE_MIPMAP
 	// The vertical step of a mip-mapped triangle, as the chip has it (Bulldog ASIC Specifications Rev 1.1, 6.8.3.4.2 and 6.7.6.2; measured on
 	// an FZ-35S, miptest v2): a line latches U and V at X = (xs + xe) >> 1 of the edge walker's values; the next line
@@ -1098,11 +1144,14 @@ module m2_te (
 	// and the step to the next pixel, in 1/64 texel (the M2 emulator's walk_edges and walk_span).
 	logic        vl_cv, vl_any, vl_tri;
 	logic signed [13:0] vl_cx, vl_xc;   // the X this line compares at (the last line's latch), the X it latches at
-	wire  signed [13:0] vl_pn = wk_lr ? px + 14'sd1 : px - 14'sd1;
 	wire         v0_lat = px == vl_xc;
 	wire         v0_c0 = vl_cv && px == vl_cx;                  // the pixel itself
+	logic [9:1]  wl, wc0, wt;           // (beside wk: latch here, compare here, the triangle's first)
+`ifdef TE_ROWSTEP_OLD
+	wire  signed [13:0] vl_pn = wk_lr ? px + 14'sd1 : px - 14'sd1;
 	wire         v0_c1 = vl_cv && !k_par && vl_pn == vl_cx;     // its pair's first, a pixel ahead of it
-	logic [9:1]  wl, wc0, wc1, wt;      // (beside wk: latch here, compare here, compare with the next pixel's, the triangle's first)
+	logic [9:1]  wc1;                   // (compare with the next pixel's)
+`endif
 	logic [13:0] ro_cu, ro_cv, ro_pu, ro_pv;    // U and V latched on this line, on the last (1/16 texel: each cut before the subtract,
 	logic [14:0] ro_y;                          // FZ35S_v5 clause 5); RO_Y
 	function automatic logic [14:0] adif(input logic [13:0] a, input logic [13:0] b);
@@ -1116,11 +1165,32 @@ module m2_te (
 	logic [14:0] rs_n, rs_x, h_x;
 	logic        h_xv;
 	wire  [13:0] m_pu = wf[7] ? ro_cu : ro_pu, m_pv = wf[7] ? ro_cv : ro_pv;
-	wire  [14:0] m_su = adif(t0_u[15:2], m_pu), m_sv = adif(t0_v[15:2], m_pv);
-	wire  [14:0] m_hu = adif(t0_u[15:2], t1_u[15:2]), m_hv2 = adif(t0_v[15:2], t1_v[15:2]);
+	wire  [14:0] m_su = adif(t0_lu, m_pu), m_sv = adif(t0_lv, m_pv);
+	wire  [14:0] m_hu = adif(t0_lu, t1_lu), m_hv2 = adif(t0_lv, t1_lv);
+`ifdef TE_PAIR_OLD
 	wire  [14:0] m_pd = !wp[9] && h_xv ? h_x : wf[9] ? 15'd0 : pd;
+`else
+	// The pair's D (FZ-35S RESULTS_05.md section 1, RULE 1 3-4: xw 39,668 / 39,936): pixels in pairs from the span's first pixel, one sample
+	// a pair, D = round_half_up(|S - S(the left neighbour)| / 2). The sample sits where the pair's first pixel in scan order is, so S
+	// against its neighbour's is the pair's first pixel against the pixel two on in scan order (left to right 2k and 2k + 2, right to
+	// left 2k + 1 and 2k - 1: the chip's x = 2k + 2 and 2k + 1 by vertex order); the last pair in a span takes the one before's (the
+	// leftmost uses its right neighbour's), a span's lone first pixel (a pair's second) its own step to the next
+	wire         m_d2v = wk[8] && wk[7] && !wf[8] && !wf[7];
+	wire  [14:0] m_d2u = adif(ts2_u[15:2], t0_u[15:2]), m_d2v_ = adif(ts2_v[15:2], t0_v[15:2]);   // (D = max(D_u, D_v))
+	wire  [14:0] m_d2 = 15'((16'(m_d2u > m_d2v_ ? m_d2u : m_d2v_) + 16'd1) >> 1);
+	wire  [14:0] m_pd = !wp[9] ? (m_d2v ? m_d2 : wf[9] ? (h_xv ? h_x : 15'd0) : pd) : wf[9] ? (h_xv ? h_x : 15'd0) : pd;
+`endif
+	// The new RO_Y, measured at c, applies from c in scan direction: x >= c left to right, x < c right to left, so a line walked right to
+	// left keeps the old RO_Y at c itself and takes the new from the next pixel (FZ-35S, serialhw RESULTS_02
+	// section 3: 384 / 384 pixels; the M2 emulator's walk_span). TE_ROWSTEP_OLD: from the pixel pair holding c, either way (m_c1)
+`ifdef TE_ROWSTEP_OLD
 	wire         m_c1 = wc1[9] && wk[8] && !wf[8];
 	wire  [14:0] m_roy = wc0[9] ? rs_x : m_c1 ? rs_n : wt[9] ? 15'd0 : ro_y;
+	wire  [14:0] m_roy_n = m_roy;
+`else
+	wire  [14:0] m_roy = wc0[9] && wk_lr ? rs_x : wt[9] ? 15'd0 : ro_y;
+	wire  [14:0] m_roy_n = wc0[9] ? rs_x : m_roy;  // (what the pixels after this one take: p_any keeps wk_lr this triangle's)
+`endif
 	wire  [14:0] m_ro = m_pd > m_roy ? m_pd : m_roy;   // D = max(pair D, RO_Y); LOD = log2 D - 4, at most 3
 	wire  [1:0]  m_lod = m_ro[14:7] != 8'd0 ? 2'd3 : m_ro[6] ? 2'd2 : m_ro[5] ? 2'd1 : 2'd0;
 `endif
@@ -1172,37 +1242,70 @@ module m2_te (
 			v1_dx <= {y[1:0], px[1:0]};
 
 			w_shf <= 24'(w_in) << w_lz;
+			// The reciprocal (FZ-35S, serialhw RESULTS_09.md sections 3-5, 639 / 639 cells): m, 1/w's mantissa
+			// in [1, 2); x0 = T[j] / 256 from its top 7 fraction bits (nr_rom + 128: prtable.py's table, its six entries off the rounding
+			// included, 128..255); m15 = m truncated to 1.15; y = 2 - m15 x0 (exact, 2^-23) cut to 20 fraction bits; x1 = floor(x0 y 2^20)
+			// / 2^20 (FZ-35S RESULTS_17.md section 1: the perspective rows 40,789 / 40,792 outside the readout's texel seam, against 40,416
+			// with y whole; the constant-1/w captures pr / pr2 / pd set 5 can't tell the two apart).
+			// TE_RCP_ONECUT: y whole, only x1 cut (the form tried first)
 			w_fg <= 9'(nr_rom(w_shf[22:16])) + 9'd128;
-			w_sh1 <= w_shf[23:8];
 			w_z1 <= w_shf == 24'd0;
-			w_m1 <= 24'(w_fg) * 24'(w_sh1);
+			w_sh1 <= w_shf[23:8];                                        // (m15, 1.15)
+			w_m1 <= 24'(w_fg[7:0]) * 24'(w_sh1);                         // m15 x0 exact, 2^-23 (x0 = w_fg / 256)
 			w_fg2 <= w_fg; w_z2 <= w_z1;
-			w_m2 <= 21'((25'h1000000 - 25'(w_m1)) >> 3);
 			w_fg3 <= w_fg2; w_z3 <= w_z2;
-			w_inv <= w_z3 ? 21'd0 : 21'((30'(w_fg3) * 30'(w_m2)) >> 8);
+`ifdef TE_RCP_ONECUT
+			w_m2x <= 25'h1000000 - 25'(w_m1);                            // 2 - m x0, 2^-23, whole
+			w_inv <= w_z3 ? 21'd0 : 21'((33'(w_fg3[7:0]) * 33'(w_m2x)) >> 11);  // x1, cut to 2^-20
+`else
+			w_m2 <= 21'((25'h1000000 - 25'(w_m1)) >> 3);                // y = 2 - m15 x0, floor to 2^-20
+			w_inv <= w_z3 ? 21'd0 : 21'((29'(w_fg3[7:0]) * 29'(w_m2)) >> 8);   // x1 = floor(x0 y 2^20), 2^-20
+`endif
 			u_r <= 37'(u_c[4]) * 37'(w_inv);
 			v_r <= 37'(v_c[4]) * 37'(w_inv);
 `ifdef TE_MIPMAP
 			t0_u <= persp_off ? u_c[5] : u_sh[42:27];
 			t0_v <= persp_off ? v_c[5] : v_sh[42:27];
 `else
-			t0_u <= {persp_off ? u_c[5][13:0] : u_sh[42:29], 2'b00};
-			t0_v <= {persp_off ? v_c[5][13:0] : v_sh[42:29], 2'b00};
+			t0_u <= persp_off ? {u_c[5][13:0], 2'b00} : u_sh[42:27];   // (1/64 for the pair divide; the 1/16 bits as before)
+			t0_v <= persp_off ? {v_c[5][13:0], 2'b00} : v_sh[42:27];
 `endif
 			t1_u <= t0_u; t1_v <= t0_v;
 `ifdef TE_MIPMAP
+`ifdef TE_DIV_PIXEL
 			ts2_u <= t1_u; ts2_v <= t1_v;
+`else
+			// The divide once a pixel pair (FZ-35S RESULTS_11.md, pg_01: 1,504 / 1,528): pairs from the span's first pixel, the pair's first
+			// pixel divided at its left edge, held to 1/64 texel; its second = floor((U64(first) + U64(the next pair's first)) / 2), shown
+			// at 1/16; a span's last pair's second its own divide. Here the second's divide is replaced as it moves on, its first ahead of it
+			// (ts2) and the next pair's first behind it (t0); the level path takes the first pixels' own (m_d2). Affine pixels as they are.
+			// TE_DIV_PIXEL: every pixel its own divide, as before
+			if (!persp_off && wp[8] && wk[8] && !wf[8] && wk[9] && wk[7] && !wf[7])
+			begin
+				ts2_u <= 16'((17'(ts2_u) + 17'(t0_u)) >> 1);
+				ts2_v <= 16'((17'(ts2_v) + 17'(t0_v)) >> 1);
+			end
+			else begin ts2_u <= t1_u; ts2_v <= t1_v; end
+`endif
 			tu <= ts2_u[15:2]; tv <= ts2_v[15:2];
 			wl <= {wl[8:1], v0_go && v0_lat};
+`ifdef TE_PAIR_ABS
+			wp <= {wp[8:1], wk_lr ? px[0] : !px[0]};    // (a pair's second: odd x left to right, even right to left)
+`else
+			// (pairs from the span's first pixel in scan order, as the divide's: FZ-35S RESULTS_11.md section 7, xwo_01, all 120 rows;
+			// TE_PAIR_ABS: by absolute x, an earlier form)
 			wp <= {wp[8:1], k_par};
+`endif
 			wc0 <= {wc0[8:1], v0_go && v0_c0};
+`ifdef TE_ROWSTEP_OLD
 			wc1 <= {wc1[8:1], v0_go && v0_c1};
+`endif
 			wt <= {wt[8:1], v0_go && vl_tri};
 			// the pixel at t0
 			if (wk[7])
 			begin
 				if (wf[7]) begin ro_pu <= ro_cu; ro_pv <= ro_cv; end
-				if (wl[7]) begin ro_cu <= t0_u[15:2]; ro_cv <= t0_v[15:2]; end
+				if (wl[7]) begin ro_cu <= t0_lu; ro_cv <= t0_lv; end
 			end
 			rs_n <= m_su > m_sv ? m_su : m_sv;
 			rs_x <= rs_n;
@@ -1213,20 +1316,31 @@ module m2_te (
 			// qtrihw v3 page 27; the M2 emulator's lod_calc). The weight w = ((4 D >> LOD) - 64) & 0x3E, five bits (FZ35S_v5 clause 8).
 			if (wk[9])
 			begin
-				ro_y <= m_roy;
+				ro_y <= m_roy_n;
 				pd <= m_pd;
 				t_min <= (lodmax != 2'd0 ? m_ro : m_pd) >= 15'd16;
 				t_inr <= lodmax != 2'd0 && m_ro >= 15'd16 && m_lod < lodmax;
 				t_lod <= m_lod;
-				// Past the coarsest level with the min field 1 (bit 0 set, point) the chip still blends: level LODMAX toward level (LODMAX + 1)
-				// mod 4, read through that level's own base register at its own coordinates (the second texel of a linear pixel, p_lod wrapping),
-				// by w = ((4 D >> LODMAX) - 64) & 0x3E, the low bits only, so it wraps past the next power of two (FZ-35S, qtrihw
-				// v7 section 3, v8 parts B and C: LODMAX 1, 2, 3). (Min 3, bilinear there, is not measured: drawn as before, no blend.)
-				t_bl <= m_lod < lodmax ? 6'({m_ro, 2'b00} >> m_lod) & 6'h3e
-					: lodmax != 2'd0 && tm_addr[11:10] == 2'b01 ? 6'({m_ro, 2'b00} >> lodmax) & 6'h3e : 6'd0;
+				// Past the coarsest level (t_two: when the min field's bit 0 is set) the weight is w = ((4 D >> LODMAX) - 64) & 0x3E, the low bits
+				// only, so it wraps past the next power of two (FZ-35S, qtrihw v7 section 3, v8 parts B and C: LODMAX 1-3); at LODMAX 0 from the
+				// pair's D alone, magnified pixels included (serialhw RESULTS_01.md 2a)
+				t_pc <= m_lod >= lodmax;
+				t_bl <= m_lod < lodmax ? 6'({m_ro, 2'b00} >> m_lod) & 6'h3e : 6'({lodmax == 2'd0 ? m_pd : m_ro, 2'b00} >> lodmax) & 6'h3e;
 			end
 `else
+`ifdef TE_DIV_PIXEL
 			tu <= t1_u[15:2]; tv <= t1_v[15:2];
+`else
+			// The divide once a pixel pair, as the builds with mip-maps (FZ-35S RESULTS_11.md, pg_01): a pair's second, not its span's last,
+			// = floor((U64(its first) + U64(the next pair's first)) / 2): its first just ahead (tp), the next pair's first behind it (t0)
+			if (!persp_off && wp[8] && wk[8] && !wf[8] && wk[9] && wk[7] && !wf[7])
+			begin
+				tu <= 14'((17'(tp_u) + 17'(t0_u)) >> 3);
+				tv <= 14'((17'(tp_v) + 17'(t0_v)) >> 3);
+			end
+			else begin tu <= t1_u[15:2]; tv <= t1_v[15:2]; end
+			tp_u <= t1_u; tp_v <= t1_v;
+`endif
 			// min or mag from the pixel pair's step (the pixel at t1, its pair's second at t0; a pair's second, a lone last pixel: the pair's D
 			// kept in pd; a one-pixel span 0)
 			wp <= {wp[8:1], k_par};
@@ -1263,19 +1377,24 @@ module m2_te (
 	// ---- texels: four asked for in T, a stage a clock from there -----------------------------------------------------------
 	logic        tk_i;
 `ifdef TE_QTRI
-	logic [1:0]  tk;                    // (the pixel's clock at T: 0, 1, a quasi-trilinear one's 2, 3)
-	assign       tk_i = tk == 2'd1;
-	wire         tk_last = t_qt ? tk == 2'd3 : tk[0];
-	wire  [1:0]  t_lvn = t_lodc + 2'(t_qt && !t_nf), t_lvo = t_lodc + 2'(t_qt && t_nf);   // (a quasi-trilinear pixel's nearer, other level)
+	logic [2:0]  tk;                    // (the pixel's clock at T: 0, 1, a quasi-trilinear one's 2, 3, two bilinear samples' 4, 5)
+	assign       tk_i = tk == 3'd1;
+	wire         tk_last = t_bb ? tk == 3'd5 : t_qt ? tk == 3'd3 : tk[0];
+	// (the level of this clock's bilinear sample, and of a quasi-trilinear pixel's point sample: two bilinear samples, A's at 0 and 1,
+	// B's at 2 and 3; one, A's or B's)
+	wire  [1:0]  t_lvn = t_lodc + 2'(t_bb ? tk[2:1] != 2'd0 : t_qt && !t_qa), t_lvo = t_lodc + 2'(t_qt && t_qa);
 `else
 	wire         tk_last = tk_i;
 	wire  [1:0]  t_lvn = t_lodc;
 `endif
 	// (a sample with no fractions, or a point sample, is its one texel: much of what's drawn is copied, one to one)
 	wire  [13:0] tu_l = tu >> t_lvn, tv_l = tv >> t_lvn;   // (for the fractions)
-	wire         t_one = !t_lin && !t_qt && (!t_bil || (tu_l[3:0] == 4'd0 && tv_l[3:0] == 4'd0));
+	wire         t_one = !t_lin && !t_qt && !t_bb && (!t_bil || (tu_l[3:0] == 4'd0 && tv_l[3:0] == 4'd0));
 `ifdef TE_QTRI
-	wire  [1:0]  p_lod = t_qt ? (tk[1] ? t_lvo : t_lvn) : t_lodc + 2'(t_lin && tk_i);
+	wire  [1:0]  p_lod = t_qt ? (tk[1] ? t_lvo : t_lvn) : t_bb ? t_lvn : t_lodc + 2'(t_lin && tk_i);
+	// (this clock's texels are a bilinear sample's, and its second row)
+	wire         t_bp = t_qt ? !tk[1] : t_bb ? !tk[2] : t_bil;
+	wire         t_r2 = t_bp && tk[0];
 `else
 	wire  [1:0]  p_lod = t_lodc + 2'(t_lin && tk_i);    // (the level of this clock's texels: a blended pixel's second is the next level's)
 `endif
@@ -1285,7 +1404,8 @@ module m2_te (
 	logic        a1_e, a2_e, a3_e, a4_e, a5_e, d0_e, d1_e, d2_e;    // the pixel's last, or a pixel without any
 `ifdef TE_QTRI
 	logic        a1_l, a2_l, a3_l, a4_l, a5_l, d0_l, d1_l, d2_l;    // the four texels' registers load (a quasi-trilinear pixel: twice)
-	logic [13:0] a1_f, a2_f, a3_f, a4_f, a5_f, d0_f, d1_f, d2_f;    // fed back, swapped; two levels' blend; U's fraction; the weight of 64
+	logic [14:0] a1_f, a2_f, a3_f, a4_f, a5_f, d0_f, d1_f, d2_f;    // the first pass again; fed back, swapped; two levels' blend; U's
+	                                                                // fraction; the weight of 64
 `else
 	wire         d2_l = d2_e && !d2_o;
 	logic [11:0] a1_f, a2_f, a3_f, a4_f, a5_f, d0_f, d1_f, d2_f;    // two levels' blend; U's fraction; the second pair's weight of 64
@@ -1296,11 +1416,24 @@ module m2_te (
 	logic [23:0] a4_base;               // the level's place in TRAM, beside a4_off
 	wire  [13:0] t_st = 14'h10 << t_lvn;     // the next texel, in LOD 0's
 	wire  [13:0] ku = tu + t_st;
+`ifdef TE_QTRI
+	wire  [13:0] kv = tv + (t_r2 ? t_st : 14'h0);
+`else
 	wire  [13:0] kv = tv + (tk_i && !t_lin ? t_st : 14'h0);
+`endif
 	wire  [9:0]  k_u0 = (tu[13:4] & umask) >> p_lod, k_u1 = (ku[13:4] & umask) >> p_lod, k_v0 = (kv[13:4] & vmask) >> p_lod;
 	wire  [10:0] uw_l = (11'(umax) + 11'd1) >> p_lod, vw_l = (11'(vmax) + 11'd1) >> p_lod;   // the level's size
-	wire  [10:0] uw_a2 = (11'(umax) + 11'd1) >> a2_lod;
-	wire  [9:0]  umax_l = 10'(uw_l - 11'd1), vmax_l = 10'(vw_l - 11'd1);
+	logic        a2_x;                  // (the sample is X: its rows 8 x the coarsest level's width apart, RESULTS_11.md section 2)
+	wire  [10:0] uw_a2n = 11'(umax) + 11'd1;                       // (the texture's width, 11 bits)
+	wire  [13:0] uw_a2 = a2_x ? 14'({uw_a2n, 3'b000} >> lodmax) : {3'b000, uw_a2n >> a2_lod};
+`ifdef TE_MIPMAP
+	// (X past the coarsest level has no clamp of its own at LODMAX 0-2: its column runs on into the rows and textures after it; at
+	// LODMAX 3 it is level 0 with level 0's own: FZ-35S RESULTS_11.md section 2)
+	wire         t_xs = t_pc && p_lod != t_lodc && lodmax != 2'd3;
+`else
+	wire         t_xs = 1'b0;
+`endif
+	wire  [9:0]  umax_l = t_xs ? 10'h3ff : 10'(uw_l - 11'd1), vmax_l = t_xs ? 10'h3ff : 10'(vw_l - 11'd1);
 	logic [32:0] d3_a, d3_b;
 	te_fetch fetch_a (.clk, .pe, .ld_tram, .ld_two, .ld_ta, .ld_pip, .ld_pa, .ld_d, .ld_d2, .r_pip, .r_a(r_reg[7:0]), .r_d,
 		.u(k_u0), .umax(umax_l), .vo(a3_vo), .lod0(a4_base), .exp(tm_exp), .pip_c(tm_pip), .c0(tm_c0), .c1(tm_c1), .o(d3_a));
@@ -1315,6 +1448,7 @@ module m2_te (
 	logic        bk_lin;
 `ifdef TE_QTRI
 	logic        bk_fb, bk_sw;          // (the bilinear result fed back; it is the coarser operand)
+	logic        bk_hd, ts_pa;          // (A is the first pass's result, from bl_h2; the last pass's floor texel's SsB)
 `endif
 
 	always_ff @(posedge clk)
@@ -1322,14 +1456,22 @@ module m2_te (
 		begin
 			// (each valid is a clock behind the data it's named beside)
 `ifdef TE_QTRI
-			a1_f <= t_qt && tk[1] ? {1'b1, !t_nf, 1'b0, 4'h0, 1'b0, t_bl} : t_lin ? {3'b001, 4'h0, 1'b0, t_bl} : t_bil ? {3'b000, tu_l[3:0], 1'b0, tv_l[3:0], 2'b00} : 14'h0;
+			// (the pass that blends: a quasi-trilinear pixel's second, its bilinear result fed back as A or B (swapped: B); two bilinear
+			// samples' third, the first's result as A, the second's fed back as B)
+			a1_f <= t_bb && tk[2] ? {3'b111, 1'b0, 4'h0, 1'b0, t_bl} : t_qt && tk[1] ? {2'b01, !t_qa, 1'b0, 4'h0, 1'b0, t_bl}
+				: t_lin ? {4'b0001, 4'h0, 1'b0, t_bl} : t_bp ? {4'b0000, tu_l[3:0], 1'b0, tv_l[3:0], 2'b00} : 15'h0;
 `else
 			a1_f <= t_lin ? {1'b1, 4'h0, 1'b0, t_bl} : t_bil ? {1'b0, tu_l[3:0], 1'b0, tv_l[3:0], 2'b00} : 12'h000;
 `endif
 			a2_v0 <= k_v0 < vmax_l ? k_v0 : vmax_l;
 			a2_lod <= p_lod;
 			a2_f <= a1_f;
-			a3_vo <= 21'(a2_v0) * 21'(uw_a2);
+			a3_vo <= 21'(24'(a2_v0) * 24'(uw_a2));     // (TRAM's addresses wrap well inside 21 bits)
+`ifdef TE_MIPMAP
+			a2_x <= t_pc && p_lod != t_lodc;
+`else
+			a2_x <= 1'b0;
+`endif
 			a3_lod <= a2_lod;
 			a4_base <= a3_lod == 2'd0 ? tm_lod0[23:0] : a3_lod == 2'd1 ? tm_lod1[23:0] : a3_lod == 2'd2 ? tm_lod2[23:0] : tm_lod3[23:0];
 			a3_f <= a2_f;
@@ -1343,8 +1485,8 @@ module m2_te (
 			begin
 				// (a quasi-trilinear pixel's second load keeps bk[0], the bilinear's floor texel: its SsB)
 `ifdef TE_QTRI
-				if (!d2_f[13]) bk[0] <= tx[0];
-				bk_fb <= d2_f[13]; bk_sw <= d2_f[12];
+				if (!d2_f[13]) begin bk[0] <= tx[0]; ts_pa <= bk[0][32]; end
+				bk_fb <= d2_f[13]; bk_sw <= d2_f[12]; bk_hd <= d2_f[14];
 `else
 				bk[0] <= tx[0];
 `endif
@@ -1363,8 +1505,10 @@ module m2_te (
 `ifdef TE_QTRI
 	// (fed back: the bilinear result of the pixel's first pass, as it leaves the V stage, r g then b a, beside the other level's texel)
 	wire  [7:0]  bl_fa = bl_oa[17:10], bl_fb = bl_ob[17:10];
-	wire  [7:0]  bl_0a = bk_fb ? (bk_sw ? bk_2a : bl_fa) : bk_0a, bl_2a = bk_fb ? (bk_sw ? bl_fa : bk_2a) : bk_2a;
-	wire  [7:0]  bl_0b = bk_fb ? (bk_sw ? bk_2b : bl_fb) : bk_0b, bl_2b = bk_fb ? (bk_sw ? bl_fb : bk_2b) : bk_2b;
+	// (and two clocks on, as a pass two later reads it: bl_h2, the first of two bilinear samples beside the second, fed back)
+	logic [15:0] bl_h1, bl_h2;
+	wire  [7:0]  bl_0a = bk_fb ? (bk_sw ? (bk_hd ? bl_h2[15:8] : bk_2a) : bl_fa) : bk_0a, bl_2a = bk_fb ? (bk_sw ? bl_fa : bk_2a) : bk_2a;
+	wire  [7:0]  bl_0b = bk_fb ? (bk_sw ? (bk_hd ? bl_h2[7:0] : bk_2b) : bl_fb) : bk_0b, bl_2b = bk_fb ? (bk_sw ? bl_fb : bk_2b) : bk_2b;
 `else
 	wire  [7:0]  bl_0a = bk_0a, bl_2a = bk_2a, bl_0b = bk_0b, bl_2b = bk_2b;
 `endif
@@ -1396,6 +1540,9 @@ module m2_te (
 		if (pe)
 		begin
 			bl_c <= d2_l ? 1'b0 : !bl_c;
+`ifdef TE_QTRI
+			bl_h1 <= {bl_fa, bl_fb}; bl_h2 <= bl_h1;
+`endif
 			bl_la <= 13'(bl_0a) * (13'd16 - 13'(bl_uf)) + 13'(bl_1a) * 13'(bl_uf);
 			bl_ua <= 13'(bl_2a) * (13'd16 - 13'(bl_uf)) + 13'(bl_3a) * 13'(bl_uf);
 			bl_lb <= 13'(bl_0b) * (13'd16 - 13'(bl_uf)) + 13'(bl_1b) * 13'(bl_uf);
@@ -1412,7 +1559,12 @@ module m2_te (
 			bx_g <= e3_o ? one_q[15:8] : bl_ob[BL_S +: 8];
 			// (the SsB isn't filtered: a bilinear sample's is the floor(u, v) texel's, bk[0], as a point sample's is (FZ-35S,
 			// bdahw v3: a 16x16 box under a 16x magnify, n 256); two levels: the nearer one's bit)
+`ifdef TE_QTRI
+			ts_c <= {ts_c[1:0], bk_hd ? (bk_wv[5] ? bk[0][32] : ts_pa) : bk_fb ? (bk_wv[5] == bk_sw ? bk[0][32] : bk[2][32])
+				: bk_lin ? (bk_wv[5] ? bk[2][32] : bk[0][32]) : bk[0][32]};
+`else
 			ts_c <= {ts_c[1:0], bk_lin ? (bk_wv[5] ? bk[2][32] : bk[0][32]) : bk[0][32]};
+`endif
 			if (e3_o) ts_c[2] <= one_q[32];
 			one_ra <= one_ra + 3'd1;
 		end
@@ -1685,7 +1837,7 @@ module m2_te (
 			e1_v <= 1'b0; e2_v <= 1'b0; e3_v <= 1'b0; e4_v <= 1'b0;
 			t2_v <= 1'b0; t3_v <= 1'b0; t4_v <= 1'b0; t5_v <= 1'b0; t6_v <= 1'b0; t7_v <= 1'b0; t8_v <= 1'b0;
 `ifdef TE_QTRI
-			tk <= 2'd0;
+			tk <= 3'd0;
 `else
 			tk_i <= 1'b0;
 `endif
@@ -1711,9 +1863,9 @@ module m2_te (
 				a1_e <= v9_v && (!t_look || t_one || tk_last);
 				a1_o <= v9_v && t_look && t_one;
 `ifdef TE_QTRI
-				a1_l <= v9_v && (!t_look || (!t_one && (tk_last || (t_qt && tk == 2'd1))));   // (as d2_e && !d2_o, with the first load)
+				a1_l <= v9_v && (!t_look || (!t_one && (tk_last || ((t_qt || t_bb) && tk == 3'd1) || (t_bb && tk == 3'd3))));   // (as d2_e && !d2_o, with the earlier loads)
 				a2_l <= a1_l; a3_l <= a2_l; a4_l <= a3_l; a5_l <= a4_l; d0_l <= a5_l; d1_l <= d0_l; d2_l <= d1_l;
-				if (v9_v && t_look && !t_one) tk <= tk_last ? 2'd0 : tk + 2'd1;
+				if (v9_v && t_look && !t_one) tk <= tk_last ? 3'd0 : tk + 3'd1;
 `else
 				if (v9_v && t_look && !t_one) tk_i <= !tk_i;
 `endif
@@ -2569,6 +2721,7 @@ module m2_te (
 				if (!p_any && !w_on)
 				begin
 					for (int i = 0; i < 7; i++) begin e_v[i] <= e_s[i]; ddx[i] <= dx_s[i]; slope[i] <= sl_s[i]; end
+					e_v[A_UW] <= wst(e_s[A_UW]); e_v[A_VW] <= wst(e_s[A_VW]);
 					wk_x2 <= x2; wk_y2 <= y2; wk_y3 <= y3;
 					wk_xst1 <= xstep1; wk_xstl <= xstepl; wk_xys1 <= xys1; wk_xysl <= xysl; wk_dy1 <= dy1; wk_dyl <= dyl;
 					wk_lr <= scan_lr; wk_wr <= wrange; wk_flat <= tri_flat; wk_still <= tri_still;
@@ -2709,7 +2862,15 @@ module m2_te (
 `ifdef TE_MIPMAP
 							// (a line that drew pixels latched at its X; this one compares there)
 							if (vl_any) begin vl_cx <= vl_xc; vl_cv <= 1'b1; end
+							// c = (XL + XR) >> 1 with XR one past the line's last pixel: over the pixels it draws, (lo + hi + 1) >> 1, which is
+							// (xs + xe + 1) >> 1 when the right end is drawn, (xs + xe) >> 1 when it's left out, either way round (FZ-35S,
+							// serialhw RESULTS_02 section 3: pixels 12-15 give c 14; the M2 emulator's walk_edges).
+							// TE_ROWSTEP_OLD: both ends inclusive, as before
+`ifdef TE_ROWSTEP_OLD
 							vl_xc <= 14'(($signed({xs[13], xs}) + $signed({xe[13], xe})) >>> 1);
+`else
+							vl_xc <= 14'(($signed({xs[13], xs}) + $signed({xe[13], xe}) + $signed({14'd0, !omit_right})) >>> 1);
+`endif
 							vl_any <= 1'b0;
 `endif
 							k_par <= 1'b0;
@@ -2734,7 +2895,8 @@ module m2_te (
 `endif
 					if (!v0_four) k_par <= !k_par;
 					for (int i = 0; i < 4; i++) s_v[i] <= clamp19(addsub(s_v[i], ddx[i], !wk_lr));
-					for (int i = 4; i < 7; i++) s_v[i] <= clamp23(addsub(s_v[i], ddx[i], !wk_lr));
+					for (int i = 4; i < 6; i++) s_v[i] <= clamp23(addsub(s_v[i], ddx[i], !wk_lr));
+					s_v[A_W] <= clamp23(addsub(s_v[A_W], ddx[A_W], !wk_lr));
 					px <= wk_lr ? px + (v0_four ? 14'sd4 : 14'sd1) : px - (v0_four ? 14'sd4 : 14'sd1);
 				end
 			end
