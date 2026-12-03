@@ -108,7 +108,6 @@ set_global_assignment -name VERILOG_MACRO "DSPP_FAST=1"
 #set_global_assignment -name VERILOG_MACRO "NO_GUN_BOARD=1"
 #set_global_assignment -name VERILOG_MACRO "PPC_REGS_BRAM=1"
 #set_global_assignment -name VERILOG_MACRO "TE_COMPRESSED=1"
-#set_global_assignment -name VERILOG_MACRO "PPC_NO_TRAP=1"
 #set_global_assignment -name VERILOG_MACRO "TE_NO_FB32=1"
 #set_global_assignment -name SEED 5
 
@@ -121,7 +120,6 @@ set_global_assignment -name VERILOG_MACRO "DSPP_FAST=1"
 # (CRT_VTOTAL; 262 without it). Seed 5 (it meets timing with this tree)
 #set_global_assignment -name VERILOG_MACRO "Z_SDRAM=1"
 #set_global_assignment -name VERILOG_MACRO "Z_CACHE_IB=11"
-#set_global_assignment -name VERILOG_MACRO "PPC_NO_TRAP=1"
 #set_global_assignment -name VERILOG_MACRO "TE_NO_FB32=1"
 #set_global_assignment -name VERILOG_MACRO "PPC_CACHE_KB=32"
 #set_global_assignment -name VERILOG_MACRO "CRT_VTOTAL=416"
