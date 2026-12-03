@@ -60,6 +60,7 @@ line in `/media/fat/linux/user-startup.sh` (`m2mpegd_autostart_on.sh` adds it, `
 |---|---|
 | `--base HEX` | the block's physical address (the core's: 30400000; no default) |
 | `--cores name,name` | the `/tmp/CORENAME` values it serves (default `btltryst`) |
+| `--rt name,name` | of those, the cores whose sessions run at real-time priority (SCHED_FIFO 20) while a movie plays, back to normal 500 ms after the core's log stops moving (default none: nice -20 for every core) |
 | `--log FILE` | its messages (default `/tmp/m2mpegd.log`: RAM, nothing is written to the SD card) |
 | `--threads 1\|2` | a picture's work on one or both ARM cores (default 2) |
 | `--pace MS` | each picture copied into game RAM MS after its data has come (default 0, as soon as it's ready). The game redraws the movie from game RAM every frame, so a copy at a fixed point in the frame stays clear of that read: the service gives 22, without which the movie tears |
@@ -67,7 +68,8 @@ line in `/media/fat/linux/user-startup.sh` (`m2mpegd_autostart_on.sh` adds it, `
 | `--check` | print what it would do and exit (maps nothing) |
 
 While no served core runs it sleeps, at normal priority, and reads `/tmp/CORENAME` once a second (one wake-up a second). While
-it serves a core it raises its priority (nice -20, so it runs as root), and lowers it again when the core goes. It leaves
+it serves a core it raises its priority (nice -20, or SCHED_FIFO 20 for a core named in `--rt`, so it runs as root), and lowers
+it again when the core goes. It leaves
 cleanly on SIGTERM / SIGINT, at once also while it sleeps. Don't run it against a core without the MPEG block: it writes the
 block's words and game RAM.
 

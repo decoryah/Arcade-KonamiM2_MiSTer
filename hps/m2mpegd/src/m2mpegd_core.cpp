@@ -85,6 +85,11 @@ mpegd_end mpegd_session(volatile uint8_t *block, volatile uint8_t *ram, const mp
 	double beat_seen = now_ms();
 	int picture_index = 0;
 	mpegd_end end = mpegd_end::stopped;
+	// (opt.active: the log moving or quiet. The daemon raises its threads to real-time priority only while it moves, so
+	// its 0.1 ms polls in a quiet spell don't hold off another real-time thread for a whole game)
+	constexpr double ACTIVE_IDLE_MS = 500;
+	bool active = false;
+	double entry_seen = 0;
 	msg(opt, "m2mpegd: attached, starting at entry %u", e);
 
 	while (true)
@@ -103,6 +108,12 @@ mpegd_end mpegd_session(volatile uint8_t *block, volatile uint8_t *ram, const mp
 		{
 			const uint32_t lo = ld32(block, OFF_LOG + 8 * slot);
 			++st.entries;
+			if (!active && opt.active)
+			{
+				opt.active(true);
+				active = true;
+			}
+			entry_seen = now_ms();
 			if (hi_kind(hi) == KIND_WRITE)
 				regs.write((hi & 0xff) << 2, lo);
 			else if (hi_kind(hi) == KIND_PICTURE_END)
@@ -238,6 +249,11 @@ mpegd_end mpegd_session(volatile uint8_t *block, volatile uint8_t *ram, const mp
 				end = mpegd_end::header_gone;
 				break;
 			}
+			if (active && t - entry_seen > ACTIVE_IDLE_MS)
+			{
+				opt.active(false);
+				active = false;
+			}
 			sleep_us(100);
 			continue;
 		}
@@ -249,6 +265,8 @@ mpegd_end mpegd_session(volatile uint8_t *block, volatile uint8_t *ram, const mp
 		unit.reset();
 	}
 
+	if (active)
+		opt.active(false);
 	beating = false;
 	heart.join();
 	if (end != mpegd_end::died)

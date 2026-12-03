@@ -21,6 +21,8 @@ struct mpegd_options
 	FILE *log = nullptr;                // messages (nullptr: none)
 	std::function<void()> drain;        // set: called after a picture's stores, before its done word (the board with game
 	                                    // RAM write-combined through m2_mem_wc: the L2 controller's store buffer drained)
+	std::function<void(bool)> active;   // set: called with true when the core's log starts moving after a quiet spell, false
+	                                    // after ACTIVE_IDLE_MS without an entry (and at the session's end if it was true)
 };
 
 struct mpegd_stats

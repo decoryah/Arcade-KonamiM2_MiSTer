@@ -4,6 +4,8 @@
 //   m2mpegd --base HEX [--cores name,name] [--log FILE] [--check]
 //     --base     the block's physical address (PROTOCOL.md; no default: scripts/m2mpegd_service.sh gives 30400000)
 //     --cores    /tmp/CORENAME values served (default btltryst)
+//     --rt       of those, the cores whose sessions run at SCHED_FIFO 20 while their log moves (default none: nice
+//                -20)
 //     --log      messages (default /tmp/m2mpegd.log)
 //     --check    print what it would do and exit (maps nothing)
 //     --threads  1 or 2 (default 2)
@@ -11,7 +13,8 @@
 //     --wc       auto (default): game RAM through /dev/m2_mem_wc if the module is loaded, else /dev/mem; on: the module
 //                or nothing; off: /dev/mem (a picture's copy: about 0.3 ms write-combined, 3.7 ms through /dev/mem)
 // While no served core runs it sleeps, at normal priority, and reads /tmp/CORENAME once a second (the boot service:
-// scripts/m2mpegd_autostart_on.sh). While it serves a core it runs at raised priority (nice -20). It leaves cleanly on
+// scripts/m2mpegd_autostart_on.sh). While it serves a core it runs at raised priority (nice -20, or SCHED_FIFO 20 for a
+// core in --rt). It leaves cleanly on
 // SIGTERM / SIGINT (present's magic cleared).
 // Not to be run against a core without the MPEG block: it writes the block's present / done words, and game RAM.
 #include "m2mpeg_protocol.h"
@@ -29,6 +32,8 @@
 #include <fcntl.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <dirent.h>
+#include <sched.h>
 #include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
@@ -39,6 +44,29 @@ namespace {
 
 // kernel/m2_mem_wc's ioctl: wmb() (the L2 controller's store buffer drained)
 constexpr unsigned long M2_MEM_WC_SYNC = _IO('M', 0x32);
+
+// --rt's real-time priority (SCHED_FIFO)
+constexpr int RT_PRIO = 20;
+
+// Every thread of the process to SCHED_FIFO RT_PRIO (on) or back to SCHED_OTHER (off; their nice values stay). Linux
+// keeps a policy per thread, and the session's threads (the heartbeat, the decoder's worker) exist before the log moves
+bool set_rt_all(bool on)
+{
+	struct sched_param sp = {};
+	sp.sched_priority = on ? RT_PRIO : 0;
+	DIR *d = opendir("/proc/self/task");
+	if (!d)
+		return false;
+	bool ok = true;
+	while (struct dirent *de = readdir(d))
+	{
+		const int tid = atoi(de->d_name);
+		if (tid > 0 && sched_setscheduler(tid, on ? SCHED_FIFO : SCHED_OTHER, &sp))
+			ok = false;
+	}
+	closedir(d);
+	return ok;
+}
 
 std::atomic<bool> g_stop{false};
 void on_signal(int) { g_stop = true; }
@@ -66,12 +94,34 @@ void sleep_ms(int ms)
 	nanosleep(&ts, nullptr);
 }
 
+// The block at base is live: the header right and the beat moving (read only; 60 ms)
+bool block_live(unsigned long base)
+{
+	const int fd = open("/dev/mem", O_RDONLY | O_SYNC);
+	if (fd < 0)
+		return false;
+	void *bm = mmap(nullptr, BLOCK_SIZE, PROT_READ, MAP_SHARED, fd, off_t(base));
+	bool live = false;
+	if (bm != MAP_FAILED)
+	{
+		volatile uint8_t *block = static_cast<volatile uint8_t *>(bm);
+		const uint32_t b0 = ld32(block, OFF_BEAT);
+		sleep_ms(60);
+		live = ld32(block, OFF_HEADER + 4) == MAGIC_HEADER && (ld32(block, OFF_HEADER) >> 16) == VERSION &&
+				ld32(block, OFF_BEAT) != b0;
+		munmap(bm, BLOCK_SIZE);
+	}
+	close(fd);
+	return live;
+}
+
 } // anonymous namespace
 
 int main(int argc, char **argv)
 {
 	unsigned long base = 0;
 	std::vector<std::string> cores = { "btltryst" };
+	std::vector<std::string> rt_cores;   // --rt: cores whose sessions run at SCHED_FIFO RT_PRIO instead of nice -20
 	const char *log_path = "/tmp/m2mpegd.log";
 	bool check = false;
 	int threads = 2;   // a picture's work on both ARM cores (with one, the worst picture tears on a board)
@@ -91,6 +141,16 @@ int main(int argc, char **argv)
 				if (c > a) cores.push_back(s.substr(a, c - a));
 			}
 		}
+		else if (!strcmp(argv[i], "--rt") && i + 1 < argc)
+		{
+			std::string s = argv[++i];
+			for (size_t a = 0, c; a <= s.size(); a = c + 1)
+			{
+				c = s.find(',', a);
+				if (c == std::string::npos) c = s.size();
+				if (c > a) rt_cores.push_back(s.substr(a, c - a));
+			}
+		}
 		else if (!strcmp(argv[i], "--log") && i + 1 < argc) log_path = argv[++i];
 		else if (!strcmp(argv[i], "--check")) check = true;
 		else if (!strcmp(argv[i], "--threads") && i + 1 < argc) threads = atoi(argv[++i]);
@@ -100,7 +160,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "--wc") && i + 1 < argc && !strcmp(argv[i + 1], "off")) { wc = WC_OFF; ++i; }
 		else
 		{
-			fprintf(stderr, "usage: m2mpegd --base HEX [--cores name,name] [--log FILE] [--check] [--threads 1|2] [--pace MS] [--wc auto|on|off]\n");
+			fprintf(stderr, "usage: m2mpegd --base HEX [--cores name,name] [--rt name,name] [--log FILE] [--check] [--threads 1|2] [--pace MS] [--wc auto|on|off]\n");
 			return 2;
 		}
 	}
@@ -180,9 +240,23 @@ int main(int argc, char **argv)
 				if (wfd >= 0)
 					o.drain = [wfd] { ioctl(wfd, M2_MEM_WC_SYNC); };
 				mpegd_stats st;
-				// raised priority for the session only (its threads, made in it, take this thread's): back to normal after
+				// raised priority for the session only (its threads, made in it, take this thread's): back to normal after.
+				// A core in --rt also gets SCHED_FIFO RT_PRIO, above another real-time thread on the ARM, but only while the
+				// core's log moves (o.active): for the whole session, the decoder's 0.1 ms polls in a quiet spell would hold
+				// such a thread off
+				bool rt = false;
+				for (auto &c : rt_cores)
+					rt |= name == c;
 				if (setpriority(PRIO_PROCESS, 0, -20))
 					fprintf(log, "m2mpegd: can't raise priority (run as root)\n");
+				if (rt)
+				{
+					fprintf(log, "m2mpegd: SCHED_FIFO %d while the core's log moves\n", RT_PRIO);
+					o.active = [log] (bool on) {
+						if (!set_rt_all(on))
+							fprintf(log, "m2mpegd: can't set SCHED_%s (%s)\n", on ? "FIFO" : "OTHER", strerror(errno));
+					};
+				}
 				const mpegd_end end = mpegd_session(block, static_cast<volatile uint8_t *>(rm), o, st);
 				setpriority(PRIO_PROCESS, 0, 0);
 				fprintf(log, "m2mpegd: session ended (%d): %llu pictures, %llu late, %llu resyncs, %llu errors, worst %.1f ms\n",
@@ -195,10 +269,16 @@ int main(int argc, char **argv)
 		}
 		munmap(bm, BLOCK_SIZE);
 		close(fd);
-		// Wait for the core to change or come back
+		// Wait for the core to change or come back: another core loaded, or this one's block live again (a reset, the
+		// same core loaded again, or one still booting when we looked: each keeps /tmp/CORENAME, so the name alone
+		// never changes)
 		const std::string was = name;
-		while (!g_stop && core_name() == was && !live)
+		bool back = live;
+		while (!g_stop && !back && core_name() == was)
+		{
 			sleep_ms(1000);
+			back = block_live(base);
+		}
 		sleep_ms(1000);
 	}
 	fprintf(log, "m2mpegd: stopped\n");
