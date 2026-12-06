@@ -1773,9 +1773,9 @@ module ppc_pipe #(
 				else
 				begin
 `ifdef PPC_DATA32
-					a_we <= xm_we; a_size <= xm_size; a_wdata <= xm_wdata[31:0]; a_upd <= xm_upd;
+					a_we <= pd.m.we; a_size <= xm_size; a_wdata <= xm_wdata[31:0]; a_upd <= pd.m.upd;
 `else
-					a_we <= xm_we; a_size <= xm_size; a_wdata <= xm_wdata; a_upd <= xm_upd;
+					a_we <= pd.m.we; a_size <= xm_size; a_wdata <= xm_wdata; a_upd <= pd.m.upd;
 `endif
 					a_cw <= cov_w(d_va[1:0], xm_size);
 					a_ipc <= ipc; a_op <= op; a_ra <= pg(rA); a_rav <= ra_v;
@@ -2083,7 +2083,7 @@ module ppc_pipe #(
 		logic       wr_en;
 		rd = xm_kind == MK_LOAD ? pg(rD) : {1'b0, rD};
 		// the update form's rA wins over rD (MAME writes it last)
-		wr_en = !(xm_upd && xm_kind == MK_LOAD && rD == rA);
+		wr_en = !(pd.m.upd && xm_kind == MK_LOAD && rD == rA);
 		if (m_valid && (!m_done || n_valid))
 		begin
 			n_valid <= 1'b1;
