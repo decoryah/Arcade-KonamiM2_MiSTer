@@ -861,7 +861,8 @@ module m2_te (
 	logic [4:0]  fd_i;
 	logic        fd_run;
 	wire  [25:0] fd_m = {2'b01, fa_aria[22:0], 1'b0} >> 1;
-	wire         fd_ge = fd_r >= fd_m;
+	wire  [26:0] fd_df = {1'b0, fd_r} - {1'b0, fd_m};
+	wire         fd_ge = !fd_df[26];            // (the subtract's borrow is the compare)
 	// (it runs on beside the rest of the set-up, and its float goes into the memory in a clock no one else writes it: fd_pend
 	// till then. S_JOB reads it first in its third round)
 	logic        fd_pend;
@@ -1503,7 +1504,9 @@ module m2_te (
 	logic [13:0] ro_cu, ro_cv, ro_pu, ro_pv;    // U and V latched on this line, on the last (1/16 texel); RO_Y
 	logic [14:0] ro_y;
 	function automatic logic [14:0] adif(input logic [13:0] da, input logic [13:0] db);
-		return da > db ? 15'(da - db) : 15'(db - da);
+		logic [14:0] df;
+		df = {1'b0, da} - {1'b0, db};       // (its borrow is da < db: no compare beside the subtracts)
+		return df[14] ? 15'(db - da) : df;
 	endfunction
 	logic [15:0] ts2_u, ts2_v;          // (the stage called t2 above; t2_v is another stage's)
 	wire         m_in = wk[8] && !wf[8];                        // the pixel at t1 is the next in the span of the one at t2
@@ -3175,8 +3178,10 @@ module m2_te (
 				S_DIV1:
 				begin
 					logic [16:0] t;
+					logic [17:0] df;
 					t = {dv_r[15:0], dv_n[dv_i]};
-					if (t >= 17'(dv_d)) begin dv_r <= t - 17'(dv_d); dv_q[dv_i] <= 1'b1; end
+					df = {1'b0, t} - 18'(dv_d);         // (its borrow is t < d)
+					if (!df[17]) begin dv_r <= df[16:0]; dv_q[dv_i] <= 1'b1; end
 					else dv_r <= t;
 					dv_i <= dv_i - 4'd1;
 					if (dv_i == 4'd0) st <= S_DIV2;
@@ -3486,7 +3491,7 @@ module m2_te (
 			if (fd_run)
 			begin
 				fd_q <= {fd_q[25:0], fd_ge};
-				fd_r <= (fd_ge ? fd_r - fd_m : fd_r) << 1;
+				fd_r <= (fd_ge ? fd_df[25:0] : fd_r) << 1;
 				fd_i <= fd_i + 5'd1;
 				if (fd_i == 5'd26) fd_run <= 1'b0;
 			end
@@ -4897,8 +4902,9 @@ module te_fadd (
 	// chooses when they're the same, unshifted), the sticky bit from the bits a mask says are shifted out (from swap
 	// through the exponents' difference and two shifts was a long path)
 	wire  [7:0]  ea = a[30:23], eb = b[30:23];
-	wire         e_b = eb > ea;
-	wire  [7:0]  d = e_b ? eb - ea : ea - eb;
+	wire  [8:0]  d_ab = {1'b0, ea} - {1'b0, eb};
+	wire         e_b = d_ab[8];                 // (eb > ea: the subtract's borrow)
+	wire  [7:0]  d = e_b ? eb - ea : d_ab[7:0];
 	wire  [26:0] ma = ea == 8'd0 ? 27'd0 : {1'b1, a[22:0], 3'b000};
 	wire  [26:0] mb = eb == 8'd0 ? 27'd0 : {1'b1, b[22:0], 3'b000};
 	wire  [26:0] ms = e_b ? ma : mb;
