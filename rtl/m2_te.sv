@@ -1178,8 +1178,11 @@ module m2_te (
 	wire signed [14:0] s_yn = 15'($signed(db_soff[11:0])) + 15'(y_n);
 
 	// what's clipped
-	wire         fbclipdis = px < 0 || y < 0 || px >= $signed({3'b000, db_fbclip[26:16]}) || y >= $signed({3'b000, db_fbclip[10:0]});
-	wire         win_in = px >= $signed({3'b000, db_xwin[26:16]}) && px < $signed({3'b000, db_xwin[10:0]})
+	// (the X compares named: the walk's clip ends below take theirs from them)
+	wire         px_lt0 = px < 0, px_gefb = px >= $signed({3'b000, db_fbclip[26:16]});
+	wire         px_gewlo = px >= $signed({3'b000, db_xwin[26:16]}), px_ltwhi = px < $signed({3'b000, db_xwin[10:0]});
+	wire         fbclipdis = px_lt0 || y < 0 || px_gefb || y >= $signed({3'b000, db_fbclip[10:0]});
+	wire         win_in = px_gewlo && px_ltwhi
 		&& y >= $signed({3'b000, db_ywin[26:16]}) && y < $signed({3'b000, db_ywin[10:0]});
 	wire         winclipdis = (db_user[8] && win_in) || (db_user[7] && !win_in);
 	wire         zon = !m_dzbuf && db_user[10];
@@ -1232,8 +1235,10 @@ module m2_te (
 	wire signed [13:0] k_hi = (k_wout && k_whi < k_fbw) ? k_whi : k_fbw;
 	wire         k_yout = y < 0 || y >= $signed({3'b000, db_fbclip[10:0]})
 		|| (k_wout && (y < $signed({3'b000, db_ywin[26:16]}) || y >= $signed({3'b000, db_ywin[10:0]})));
-	wire         k_after = wk_lr ? px >= k_hi : px < k_lo;
-	wire         k_before = wk_lr ? px < k_lo : px >= k_hi;
+	// (px >= k_hi, px < k_lo from the clips' own compares: k_hi is the lower of the two far sides, k_lo the higher near one)
+	wire         k_gehi = px_gefb || (k_wout && !px_ltwhi), k_ltlo = px_lt0 || (k_wout && !px_gewlo);
+	wire         k_after = wk_lr ? k_gehi : k_ltlo;
+	wire         k_before = wk_lr ? k_ltlo : k_gehi;
 	wire signed [13:0] k_to = wk_lr ? (k_lo < pxe ? k_lo : pxe) : (k_hi - 14'sd1 > pxe ? k_hi - 14'sd1 : pxe);
 	logic        k_prev;                // the last pixel walked in this span was outside them
 	logic        hg_stop;               // (rule DB-HANG, below: the source interlock has stopped the walk)
