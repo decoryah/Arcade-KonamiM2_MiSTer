@@ -58,7 +58,8 @@ module m2_mpeg
 	typedef enum logic [1:0] { M_IDLE, M_SLICES, M_READAHEAD, M_DONE } mst_t;
 	mst_t        ms;
 	logic [31:0] cfg, int_en, int_st, cur_a, cur_n, nxt_a, nxt_n, parser, isize, crop;
-	logic [31:0] shift, used;
+	logic [31:0] shift;
+	logic [1:0]  used;                  // the bytes taken from this buffer since it or the bitstream started, up to 3 (all a rewind asks)
 	logic [7:0]  last_sc;
 	logic [7:0]  ra [0:1];
 	logic [1:0]  ra_n;
@@ -302,7 +303,7 @@ module m2_mpeg
 			ms <= M_IDLE; ps <= P_IDLE; kick <= 1'b0; lb_v <= 1'b0; w_v <= 1'b0;
 			cfg <= 32'h0; int_en <= 32'h0; int_st <= 32'h0; cur_a <= 32'h0; cur_n <= 32'h0; nxt_a <= 32'h0; nxt_n <= 32'h0;
 			parser <= 32'h0; isize <= 32'h0; crop <= 32'h0;
-			shift <= 32'hffffffff; last_sc <= 8'h00; ra_n <= 2'd0; ev <= 3'd0; used <= 32'h0;
+			shift <= 32'hffffffff; last_sc <= 8'h00; ra_n <= 2'd0; ev <= 3'd0; used <= 2'd0;
 		end
 		else
 		begin
@@ -311,7 +312,7 @@ module m2_mpeg
 				P_WAIT: if (wait_n == 10'd0) ps <= P_TAKE; else wait_n <= wait_n - 10'd1;
 				P_TAKE:
 				begin
-					if (cur_n == 32'h0 && nxt_n != 32'h0) begin cur_a <= nxt_a; cur_n <= nxt_n; nxt_n <= 32'h0; used <= 32'h0; end
+					if (cur_n == 32'h0 && nxt_n != 32'h0) begin cur_a <= nxt_a; cur_n <= nxt_n; nxt_n <= 32'h0; used <= 2'd0; end
 					// (what's been given now is read from memory: the line read before may be of an address whose bytes have changed
 					// since, a buffer used again or one that was still being filled)
 					lb_v <= 1'b0; w_v <= 1'b0;
@@ -325,7 +326,7 @@ module m2_mpeg
 						else if (!w_hit) ps <= P_WORD;
 						else
 						begin
-							cur_a <= cur_a + 32'd1; cur_n <= cur_n - 32'd1; used <= used + 32'd1;
+							cur_a <= cur_a + 32'd1; cur_n <= cur_n - 32'd1; if (used != 2'd3) used <= used + 2'd1;
 							if (ms == M_SLICES)
 							begin
 								shift <= sc;
@@ -334,7 +335,8 @@ module m2_mpeg
 									last_sc <= byte_in;
 									if (cropped_b)
 									begin
-										if (used + 32'd1 >= 32'd4) begin cur_a <= cur_a - 32'd3; cur_n <= cur_n + 32'd3; used <= used - 32'd3; end
+										// (the count isn't read again before the bitstream starts again, which clears it)
+										if (used == 2'd3) begin cur_a <= cur_a - 32'd3; cur_n <= cur_n + 32'd3; end
 										ms <= M_DONE; ev <= 3'd0; ra_n <= 2'd0;
 										if (!HPS) int_st <= int_st | I_DONE;
 										ps <= P_IDLE;
@@ -384,7 +386,7 @@ module m2_mpeg
 						else if (!cfg[1])
 						begin
 							// the bitstream starts
-							ms <= M_SLICES; shift <= 32'hffffffff; ra_n <= 2'd0; ev <= 3'd0; used <= 32'h0;
+							ms <= M_SLICES; shift <= 32'hffffffff; ra_n <= 2'd0; ev <= 3'd0; used <= 2'd0;
 							if (nxt_n != 32'h0) kick <= 1'b1;
 						end
 						else if (wd[4] && ms == M_DONE && ev != 3'd7) ev <= ev + 3'd1;
