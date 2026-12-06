@@ -1322,9 +1322,8 @@ module m2_te (
 	logic [20:0] w_inv;
 	logic [15:0] u_c [0:5];
 	logic [15:0] v_c [0:5];
-	logic [2:0]  us_c [0:5];
-	logic [2:0]  vs_c [0:5];
-	logic [4:0]  ws_c [0:5];
+	logic [4:0]  ul_c [0:5];             // (the shifts below, made at the stage's start: 7 + w's normalising less u's, v's; 0 to 30)
+	logic [4:0]  vl_c [0:5];
 	logic [36:0] u_r, v_r;
 	logic [13:0] tu, tv;                // 10.4
 
@@ -1348,7 +1347,7 @@ module m2_te (
 			default: np_sh = 5'd18;
 		endcase
 	// (ur shifted by w's normalising less uw's, kept to the bits that matter: 7 up, so as not to shift right)
-	wire  [5:0]  u_ls = 6'd7 + 6'(ws_c[5]) - 6'(us_c[5]), v_ls = 6'd7 + 6'(ws_c[5]) - 6'(vs_c[5]);
+	wire  [5:0]  u_ls = 6'(ul_c[5]), v_ls = 6'(vl_c[5]);
 	wire  [66:0] u_sh = 67'(u_r) << u_ls, v_sh = 67'(v_r) << v_ls;
 	// (the divide's output kept to 10.6, modulo 1024 texels: the bits above dropped, FZ-35S texa R2 / texa2 OVF2; the UVMAX clamp acts
 	// on that, at the texels' T)
@@ -1668,11 +1667,11 @@ module m2_te (
 
 			u_c[0] <= persp_off ? 16'(uw_in >> (np_sh - 5'd2)) : u_nv[22:7];
 			v_c[0] <= persp_off ? 16'(vw_in >> (np_sh - 5'd2)) : v_nv[22:7];
-			us_c[0] <= u_ns; vs_c[0] <= v_ns; ws_c[0] <= w_lz;
+			ul_c[0] <= 5'(6'd7 + 6'(w_lz) - 6'(u_ns)); vl_c[0] <= 5'(6'd7 + 6'(w_lz) - 6'(v_ns));
 			for (int i = 1; i < 6; i++)
 			begin
 				u_c[i] <= u_c[i - 1]; v_c[i] <= v_c[i - 1];
-				us_c[i] <= us_c[i - 1]; vs_c[i] <= vs_c[i - 1]; ws_c[i] <= ws_c[i - 1];
+				ul_c[i] <= ul_c[i - 1]; vl_c[i] <= vl_c[i - 1];
 			end
 		end
 
