@@ -782,7 +782,17 @@ module m2_te (
 	val_t        e_v [0:6];             // the edge's, walked
 	val_t        ddx [0:6];
 	val_t        slope [0:6];
-	val_t        s_v [0:6];             // the pixel's
+	val_t        s_v [0:6];             // the pixel's: s_c, s_uv and s_w, each as wide as the values it takes, as val_t
+	logic [18:0] s_c [0:3];             // (the colours: always clamped, 0 to 2^19 - 1)
+	logic signed [25:0] s_uv [0:1];     // (u/w, v/w: clamped, or a right-to-left omit-right line's start e_v - d/dx, a 25-bit
+	                                    // value less a 24-bit one, unclamped)
+	logic [22:0] s_w;                   // (1/w: always clamped, 0 to 2^23 - 1)
+	always_comb
+	begin
+		for (int i = 0; i < 4; i++) s_v[i] = val_t'({8'h00, s_c[i]});
+		s_v[A_UW] = val_t'(s_uv[0]); s_v[A_VW] = val_t'(s_uv[1]);
+		s_v[A_W] = val_t'({4'h0, s_w});
+	end
 	logic signed [15:0] x1, x2, x3, y1, y2, y3;
 	logic [1:0]  v_top, v_mid, v_bot;
 	logic [1:0]  wrange;
@@ -1089,6 +1099,22 @@ module m2_te (
 		logic [27:0] t;
 		t = {as_x, 1'b1} + {as_y ^ {27{sub}}, sub};
 		return val_t'(t[27:1]);
+	endfunction
+	// (a pixel step of a colour and of 1/w on adders as wide as their sums: a colour, 0 to 2^19 - 1, and its d/dx, a 20-bit two's
+	// complement value (ddx_sp), make a 21-bit one; 1/w, 0 to 2^23 - 1, and its 24-bit d/dx a 25-bit one; each then clamped)
+	function automatic logic [18:0] cstep(input logic [18:0] cx, input logic [19:0] cd, input logic sub);
+		logic [21:0] t;
+		logic signed [20:0] v;
+		t = {2'b00, cx, 1'b1} + {{cd[19], cd} ^ {21{sub}}, sub};
+		v = $signed(t[21:1]);
+		return v < 0 ? 19'd0 : v > 21'sh07ffff ? 19'h7ffff : v[18:0];
+	endfunction
+	function automatic logic [22:0] wstep(input logic [22:0] wx, input logic [23:0] wdx, input logic sub);
+		logic [25:0] t;
+		logic signed [24:0] v;
+		t = {2'b00, wx, 1'b1} + {{wdx[23], wdx} ^ {25{sub}}, sub};
+		v = $signed(t[25:1]);
+		return v < 0 ? 23'd0 : v > 25'sh07fffff ? 23'h7fffff : v[22:0];
 	endfunction
 	// the edge's values step on one adder each: NX_A1 adds the slope, NX_A2 the step along the span (taken off going right to left);
 	// in NX_DONE it gives a line's start its first pixel's values (e_v - ddx, where that's used: right to left; 1/w without the edge's
@@ -3427,10 +3453,11 @@ module m2_te (
 							k_par <= 1'b0;
 							ph_done <= 1'b0;
 							// (e_v - ddx on the edge's adder: ev_sum)
-							for (int i = 0; i < 6; i++) s_v[i] <= spane(i, (omit_right && !wk_lr) ? ev_sum[i] : i < 4 ? e_v[i] : ev_out[i]);
+							for (int i = 0; i < 4; i++) s_c[i] <= 19'(spane(i, (omit_right && !wk_lr) ? ev_sum[i] : e_v[i]));
+							for (int i = 4; i < 6; i++) s_uv[i - 4] <= 26'(spane(i, (omit_right && !wk_lr) ? ev_sum[i] : ev_out[i]));
 							// (1/w without the edge's integer bit: clampe)
 							// (a right-to-left omit-right start's 1/w clamped as every pixel's: FZ-35S algs3 c2a / c2b, rule SW-C2W)
-							s_v[A_W] <= (omit_right && !wk_lr) ? clamp23(ev_sum[A_W]) : ev_out[A_W];
+							s_w <= 23'((omit_right && !wk_lr) ? clamp23(ev_sum[A_W]) : ev_out[A_W]);
 							px <= ls_px;
 							pxe <= ls_pxe;
 							wk_skip <= 1'b0;
@@ -3448,8 +3475,9 @@ module m2_te (
 					wk_first <= 1'b0;
 					vl_any <= 1'b1; vl_tri <= 1'b0;
 					if (!v0_four) k_par <= !k_par;
-					for (int i = 0; i < 4; i++) s_v[i] <= clamp19(addsub(s_v[i], ddx_sp[i], !wk_lr));
-					for (int i = 4; i < 7; i++) s_v[i] <= clamp23(addsub(s_v[i], ddx_sp[i], !wk_lr));
+					for (int i = 0; i < 4; i++) s_c[i] <= cstep(s_c[i], ddx_sp[i][19:0], !wk_lr);
+					for (int i = 4; i < 6; i++) s_uv[i - 4] <= 26'(clamp23(addsub(s_v[i], ddx_sp[i], !wk_lr)));
+					s_w <= wstep(s_w, ddx_sp[A_W][23:0], !wk_lr);
 					px <= wk_lr ? px + (v0_four ? 14'sd4 : 14'sd1) : px - (v0_four ? 14'sd4 : 14'sd1);
 				end
 			end
