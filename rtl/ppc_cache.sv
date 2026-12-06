@@ -38,7 +38,13 @@
 module ppc_cache #(parameter int KB = 32) (
 	input  logic        clk,
 	input  logic        rst,
+`ifdef PPC_CACHE_KB
+	// verilator lint_off UNUSEDSIGNAL
+`endif
 	input  logic [1:0]  size,           // 0: KB a side, 1: KB / 2, 2: KB / 4, 3: KB / 8 (taken at reset): a smaller cache's geometry
+`ifdef PPC_CACHE_KB
+	// verilator lint_on UNUSEDSIGNAL
+`endif
 	input  logic        sn_v,
 	input  logic [31:5] sn_a,
 
@@ -106,16 +112,30 @@ module ppc_cache #(parameter int KB = 32) (
 	localparam int FIFO = 4;
 	localparam int IB = $clog2(KB) + 9;       // the index's top address bit (12 at 8 KB)
 	localparam int LW = IB - 4;               // a line's index
+`ifdef PPC_CACHE_KB
+	// (a build that sets PPC_CACHE_KB has no size choice, rtl/m2_boot.sv's size is 0 there: the index is all of IB:5, and the tags
+	// keep nothing below it, since a physical address's bits up to 16 are its virtual one's, a BAT's block being 128 KB or more)
+	localparam int IBM = IB;
+`else
 	localparam int IBM = IB - 3;              // ... at the smallest size (size 3)
+`endif
 	localparam int TW = 32 - IBM;             // a tag: valid, then the physical address above the smallest size's index
 	localparam int DB = IB - 1;               // the data side's: two ways of KB / 2
 	localparam int DL = DB - 4;
+`ifdef PPC_CACHE_KB
+	localparam int DBM = DB;
+`else
 	localparam int DBM = DB - 3;
+`endif
 	localparam int DT = 32 - DBM;
 
 	// the size, taken at reset (the sweep that follows empties every line), and the index bits it keeps (each side's top three can go)
+`ifdef PPC_CACHE_KB
+	wire  [1:0]  sz = 2'd0;
+`else
 	logic [1:0]  sz;
 	always_ff @(posedge clk) if (rst) sz <= size;
+`endif
 	wire  [LW-1:0] imask = {sz < 2'd1, sz < 2'd2, sz < 2'd3, {(LW-3){1'b1}}};
 	wire  [DL-1:0] dmask = {sz < 2'd1, sz < 2'd2, sz < 2'd3, {(DL-3){1'b1}}};
 `define IX(a) ((a[IB:5]) & imask)
