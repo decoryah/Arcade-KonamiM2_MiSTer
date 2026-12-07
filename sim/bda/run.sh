@@ -1,5 +1,5 @@
 #!/bin/bash
-# run.sh: rtl/m2_bda.sv's line interrupts (tb_vint.cpp: each VLINE fires once a field at its count; 0 at the field's last count, VLOC the raster's line + 1)
+# run.sh: rtl/m2_bda.sv's line interrupts (tb_vint.cpp: each VLINE fires once a field at its count; 0 with line 1 at the wrap, VLOC the raster's line + 1 with the field bit 1)
 set -e
 cd "$(dirname "$0")"
 B=~/build_m2/bda_vint

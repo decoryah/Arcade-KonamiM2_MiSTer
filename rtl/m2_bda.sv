@@ -54,14 +54,14 @@ module m2_bda (
 		ln <= ln_nx;
 	assign line = ln;
 
-	// A line of 0 comes on the frame's last line, the one before VLOC 1 (VLOC 262, or 416 on the arcade raster), as MAME's line 0
-	// comes at the wrap of its count (3dom2.cpp set_vint_timer): the OS video driver (devices/bdavideo/bdavideo.c) writes
-	// VLINE0 = 0 and enables INT_BDA_V0 to start its beam FIRQ, which then schedules each next line itself. Without it a boot
-	// whose driver didn't schedule a line by other means never gets a view's signals: the TE driver keeps every list waiting
-	// (IMSA's black screen on the console build). VLOC itself never reads 0.
-	wire [10:0] vtot = arc ? 11'd416 : 11'd262;
-	wire [10:0] vl0 = vint[30:20] == 11'd0 ? vtot : vint[30:20];
-	wire [10:0] vl1 = vint[14:4] == 11'd0 ? vtot : vint[14:4];
+	// A line is a plain compare with VLOC's count, and the count is 0 at the frame's start: measured on a Panasonic FZ-35S, a
+	// line of 0 on a progressive raster (262 lines at 15.7 kHz, 525 at 31.5 kHz) fires once a frame at the wrap, together
+	// with line 1 (the 0 lasts well under a microsecond there). On this raster it is line 1's compare. The OS video driver
+	// (devices/bdavideo/bdavideo.c) writes VLINE0 = 0 and enables INT_BDA_V0 to start its beam FIRQ, which then schedules
+	// each next line itself; without it the TE driver keeps every list waiting. The arcade monitor's 416-line raster is not
+	// measured: the same rule, as both measured progressive rasters agree.
+	wire [10:0] vl0 = vint[30:20] == 11'd0 ? 11'd1 : vint[30:20];
+	wire [10:0] vl1 = vint[14:4] == 11'd0 ? 11'd1 : vint[14:4];
 	wire ln_ok = ln_end;
 	wire vhit0 = ln_ok && vl(ln_nx) == vl0;
 	wire vhit1 = ln_ok && vl(ln_nx) == vl1;
@@ -74,7 +74,7 @@ module m2_bda (
 			20'h10050: rd = pb_st | lines | (vint[31] ? 32'h1 << L_VINT0 : 32'h0) | (vint[15] ? 32'h1 << L_VINT1 : 32'h0);
 			20'h20000: rd = mcfg;
 			20'h20004: rd = mref;
-			20'h30000: rd = {18'h0, vl(ln), 3'b000};
+			20'h30000: rd = {17'h0, 1'b1, vl(ln), 3'b000};   // (bit 14, the field: 1 on a progressive raster, FZ-35S)
 			20'h30004: rd = vint;
 			default: ;
 		endcase
