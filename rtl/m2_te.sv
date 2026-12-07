@@ -187,7 +187,8 @@ module m2_te (
 			|| r_reg == 9'd19) : 1'b0);
 	wire         r_x450 = r_list && r_unit == 3'd3 && r_reg == 9'h114;
 	wire  [31:0] mm_new = md(gc_master, r_d, r_mode);
-	logic        irp_early;             // at the list's end, with pixels still on their way or the caches not yet written back
+	logic        sy;                    // a SYNC was written: IRP reads sy_irp, just past it, until the next flush ends (I_FLUSH)
+	logic [29:0] sy_irp;
 	// The blender's Status register (DB 0x48010): 16 bits, AnyRend 0, ZFuncStat 3:1, ALUStat 12:4, ZClip 13, WinClip 14, FBClip 15 (IBM bits
 	// 16-31: a list writing ffffffff reads 0000ffff). Drawing sets AnyRend (a written pixel), WinClip and FBClip (a pixel the window or the
 	// frame buffer clips), ZClip (a pixel outside the Z window: st_zclip), ZFuncStat (the Z test's answer, > = <) and ALUStat (each
@@ -263,14 +264,17 @@ module m2_te (
 				9'd2: rd = gc_idata;
 				9'd3: rd = 32'(gc_icntl);
 				9'd4: rd = gc_ddata;
-				9'd5: rd = gc_dcntl;
+				9'd5: rd = gc_dcntl | {26'h0, sy, 5'h0};
 				// (the instruction pointers read back as physical addresses, as MAME's: the OS adds the RAM base back, TEPaused())
 				9'd6: rd = {2'b00, gc_iwp[29:0]};
-				// (IRP reads one word short while the engine is busy, and its end only once the list's pixels are out and the caches
-				// written back: a program that waits for IRP to reach a list's end and then writes the registers itself, as IMSA does
-				// between its clearing, scene and shadow lists, would else change the destination under lines still in the color
-				// cache, and those meant for the Z buffer went to memory. A chip has no cache to write back)
-				9'd7: rd = {2'b00, irp_early ? gc_irp[29:0] - 30'd4 : gc_irp[29:0]};
+				// (IRP is the fetch pointer: it reaches IWP while the last triangles still draw. A SYNC holds it just past itself, and
+				// TEDCntl's SYNC bit set, until the pipeline is idle: measured on a Panasonic FZ-35S, IRP waited after a SYNC until the
+				// last pixel was in memory, and the SYNC bit fell then. Bulldog ASIC Specification (1995) 6.3.4.3 table 6.3.5, and
+				// figure 6.5.10, Shutdown to NoInst on MemStateIdle & AllIdle. Here idle is the next flush's end, the caches written
+				// back: when the list stops or waits at IWP. A program that waits for IRP to reach a list's end and then writes the
+				// registers itself, as IMSA does between its clearing, scene and shadow lists (each ends SYNC, PAUSE), so finds every
+				// pixel in memory)
+				9'd7: rd = {2'b00, sy ? sy_irp : gc_irp[29:0]};
 				9'd8: rd = gc_ien;
 				9'd9: rd = gc_ist;
 				default: ;
@@ -2413,8 +2417,6 @@ module m2_te (
 	logic        l_mid, l_ret;          // suspended inside an instruction (I_WAIT once the caches are flushed); it goes on in V_FIELD (1) or I_REGS
 	wire  [29:0] l_room = gc_iwp[29:0] - gc_irp[29:0];   // the list's bytes written beyond IRP
 	wire         l_wait = l_room == 30'd0;
-	// (not only at IWP: IMSA's clearing list ends at a pause instruction, and the caches took another 1,162 clocks in the bench)
-	assign       irp_early = st != I_STOP && st != I_WAIT;
 	wire         fl_done = st == I_FLUSH && !c_flush && c_fdone && z_fdone;   // the caches' flush ends in this clock
 	wire  [31:0] iwp_new = md(gc_iwp, r_d, r_mode);
 	logic [13:0] mm_dst;
@@ -2452,7 +2454,7 @@ module m2_te (
 			gc_icntl <= 6'h0;
 			fd_run <= 1'b0; fd_pend <= 1'b0; fc_run <= 1'b0; sc <= SC_IDLE; vf_v <= 1'b0; vm_v <= 4'd0; w_on <= 1'b0;
 			es_cntl <= 3'd0; vcnt <= 2'd0; tsort <= 3'd0; run_stop <= 1'b0; start_p <= 1'b0; end_set <= 32'h0;
-			l_end <= 1'b0; l_mid <= 1'b0;
+			l_end <= 1'b0; l_mid <= 1'b0; sy <= 1'b0;
 			mm_unc <= 1'b0; ux_seek <= 1'b0; ux_end <= 1'b0;
 			hg_stop <= 1'b0; hg_pv <= 1'b0; hg_fl <= 1'b0; hg_fs <= 1'b0;
 			db_super <= 32'h0; db_user <= 32'h0; db_discard <= 32'h0; tm_cntl <= 32'h0; tm_addr <= 32'h0;
@@ -2489,6 +2491,7 @@ module m2_te (
 					begin
 						ist_set <= end_set;
 						end_set <= 32'h0;
+						sy <= 1'b0;
 						lb_inv <= 1'b1;
 						run_stop <= 1'b0;
 						// (TEDCntl reads 0 after every list, TEICntl after a list that stops: FZ-35S privprobe s2 / s9, rule CPU-AFTER)
@@ -2579,6 +2582,7 @@ module m2_te (
 						// load: FZ-35S settle5 s4, settle6d td / tda, settle7 td7 / tdjj7, holes4 / holes6: rules GC-TEDMULTI, GC-JRJA,
 						// GC-TLDSYNC. JR's offset without its low 2 bits: settle5 s10, rule GC-LOW2)
 						if (dc_new[4] && !dc_new[5] && !dc_new[2] && !dc_new[1]) begin run_stop <= 1'b1; st <= I_AFTER; end
+						if (dc_new[5]) begin sy <= 1'b1; sy_irp <= gc_irp[29:0]; end
 						// (INT raises DfInstrInt, bit 23 / value 0x100, which goes to the BDA directly, not through IntEn, with TEDCntlData's
 						// low 8 bits copied into DfInstrIntVect (Bulldog ASIC Specification (1995) 6.3.6.1 table 6.3.12; FZ-35S settle6d tdi / tdjj: rule GC-INT,
 						// fitted). Every build)
@@ -3583,7 +3587,7 @@ module m2_te (
 								// to finish; the caches keep what they hold until the next flush.)
 								if (mm_new[0])
 								begin
-									st <= I_STOP; l_end <= 1'b0; l_mid <= 1'b0; start_p <= 1'b0; run_stop <= 1'b0; end_set <= 32'h0;
+									st <= I_STOP; l_end <= 1'b0; l_mid <= 1'b0; sy <= 1'b0; start_p <= 1'b0; run_stop <= 1'b0; end_set <= 32'h0;
 									// (a walk the source interlock holds ends without drawing the rest: on the chip the reset ends
 									// it, colb4's hung modes; every other walk is left to finish, as before. FZ-35S settle5 s1v
 									// suggests the chip's reset ends a running walk too: not modeled)
@@ -3601,7 +3605,7 @@ module m2_te (
 									if (ic_new[5]) gc_irp <= gc_idata;
 									lb_inv <= 1'b1;
 									run_stop <= 1'b0;
-									l_end <= 1'b0; l_mid <= 1'b0;
+									l_end <= 1'b0; l_mid <= 1'b0; sy <= 1'b0;
 									// (a start while the caches are flushed waits for the flush; one in the clock the flush ends goes
 									// ahead here: start_p set then would be left over, the TE stopped and the list never run)
 									if (st == I_FLUSH && !fl_done) start_p <= 1'b1;
