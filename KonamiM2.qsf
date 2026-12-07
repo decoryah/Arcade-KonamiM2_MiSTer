@@ -48,8 +48,8 @@ set_global_assignment -name ECO_OPTIMIZE_TIMING ON
 set_global_assignment -name PERIPHERY_TO_CORE_PLACEMENT_AND_ROUTING_OPTIMIZATION ON
 set_global_assignment -name PHYSICAL_SYNTHESIS_ASYNCHRONOUS_SIGNAL_PIPELINING ON
 set_global_assignment -name ALM_REGISTER_PACKING_EFFORT MEDIUM
-# seed 5: the default build's (it met setup and hold at all four timing corners in a fit of this design)
-set_global_assignment -name SEED 5
+# seed 11: the default build's (it met setup and hold at all four timing corners in a fit of this design)
+set_global_assignment -name SEED 11
 
 # Every build: no lfd / stfd family and no string instructions in the CPUs (rtl/ppc_pipe.sv): each takes the 602's emulation trap,
 # 0x1600 (user's manual 4.5.18). A real 602 traps the strings and an lfd of anything but an exact normal single, and runs stfd and
@@ -97,7 +97,7 @@ set_global_assignment -name VERILOG_MACRO "DSPP_FAST=1"
 #set_global_assignment -name VERILOG_MACRO "PPC_CACHE_KB=4"
 # Battle Tryst's build: its 800 x 300 Z buffer in the SDRAM board's memory, and what the game doesn't use left out to make room for its compressed
 # texture loads, the MPEG unit's control and the CD streaming (see rtl/m2_te.sv and rtl/ppc_pipe.sv). Its RBF goes in _Arcade/cores as
-# KonamiM2Tryst_<date>.rbf, the name its MRA asks for. It needs the SDRAM board. (Seed 7:
+# KonamiM2Tryst_<date>.rbf, the name its MRA asks for. It needs the SDRAM board. (Seed 13:
 # it met setup and hold at all four timing corners in a fit of this design)
 #set_global_assignment -name VERILOG_MACRO "Z_SDRAM=1"
 #set_global_assignment -name VERILOG_MACRO "CD_STREAM=1"
@@ -109,7 +109,7 @@ set_global_assignment -name VERILOG_MACRO "DSPP_FAST=1"
 #set_global_assignment -name VERILOG_MACRO "PPC_REGS_BRAM=1"
 #set_global_assignment -name VERILOG_MACRO "TE_COMPRESSED=1"
 #set_global_assignment -name VERILOG_MACRO "TE_NO_FB32=1"
-#set_global_assignment -name SEED 7
+#set_global_assignment -name SEED 13
 
 # Hell Night's build: the default build (the YMZ280B and the guns) with the Z buffer in the SDRAM board's memory, as High Res draws
 # 512 x 384 and its Z buffer (384 KB) is larger than block RAM holds. Its MRA's board byte sets bit 4, the arcade monitor's raster and
