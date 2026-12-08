@@ -3,8 +3,8 @@
 # it (tb_fast.cpp: random programs against MAME's logic, then the DMA and host cases of tb_dspp). NOBUILD=1 reuses the
 # build; NSETS=2..4 sets the core's operand sets (default 3); LINT=1 only lints the RTL. FAST_SV=<file> benches another
 # copy of the core (run_fast_broken.sh: copies with one rule taken out, which the bench must catch). VFLAGS and TB_CFLAGS
-# (optional): more for verilator and the bench's compile, e.g. the chip's 32 channels in the bench:
-# TB_CFLAGS=-DTB_NCH=32.
+# (optional): more for verilator and the bench's compile. The bench models the chip's 32 channels, as the core has
+# them (TB_NCH in tb_fast.cpp).
 set -e
 R=$(cd "$(dirname "$0")/../.." && pwd)
 F=${FAST_SV:-$R/rtl/m2_dspp_fast.sv}

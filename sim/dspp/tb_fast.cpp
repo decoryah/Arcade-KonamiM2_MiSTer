@@ -30,7 +30,7 @@ using std::vector;
 static Vm2_dspp_fast *t;
 static uint64_t clocks;
 #ifndef TB_NCH
-#define TB_NCH 16       // the DSP's channels: 16, or 32 (the chip's, -DTB_NCH=32)
+#define TB_NCH 32       // the DSP's channels: the chip's 32, as the core has them (-DTB_NCH=16: the old 16-channel model)
 #endif
 static uint32_t rnd = 12345;
 static uint32_t rn() { rnd = rnd * 1103515245 + 12345; return rnd >> 8; }
