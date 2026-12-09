@@ -270,7 +270,7 @@ Pause again goes on (a reset ends it too). While paused, Step runs one frame and
 | Off-screen edge (shown with a player on Sinden or Light gun) | 4 px, 2 px, 8 px, 10 px: a gun this near the left or right edge, or the top, is off the screen (to reload) |
 | Service mode | Off, On: the game's service menu |
 | Pause when OSD is open | Off, On |
-| Advanced: CPU caches (at reset) | 32 KB, 16 KB, 8 KB, 4 KB as the 602 (each side; Hell Night's build is fixed at 32 KB) |
+| Advanced: CPU caches (at reset) | 32 KB, 16 KB, 8 KB, 4 KB as the 602 (each side) |
 | Advanced: SDRAM read timing (Battle Tryst, Heat of Eleven, Hell Night) | Normal, Late: the Z buffer's reads a clock later, for a module that answers slowly |
 | Advanced: CPU 2 DEC interrupt | Off (the default), On: whether CPU 2 takes its decrementer exception. On is the 602's own behavior, but with it the M2 OS's scheduler can run on CPU 2 and corrupt its task queue (a freeze after hours); DEC counts either way |
 | DIP Switches | Polystars and Total Vice: Sound Output (Stereo, Mono), Flip Screen (Off, On). Evil Night and Hell Night: Flip Screen. Battle Tryst and Heat of Eleven: none |
