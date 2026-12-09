@@ -111,6 +111,53 @@ set_global_assignment -name VERILOG_MACRO "DSPP_FAST=1"
 #set_global_assignment -name VERILOG_MACRO "TE_NO_FB32=1"
 #set_global_assignment -name SEED 13
 
+# The M2 console as 3DOM2, a MiSTer console core: the base machine without Konami's boards (M2_CONSOLE: no M48T58, Konami
+# I/O, ATAPI drive or CD audio; their addresses read 0). Its CONF_STR name is 3DOM2 (M2_3DOM2), so it goes in _Console as
+# 3DOM2_<date>.rbf with no MRA and Main's folder for it is games/3DOM2; "Load Boot ROM" (the modified Main sends the RAM image
+# after it); the board byte fixed (the development card, 2 x 8 MB). The design has two machines (M2_BOTH: each difference
+# between them follows one bit, fz35). This build is the FZ-35S alone (M2_FZ35_ONLY, KonamiM2.sv): the bit is fixed at
+# FZ-35S, there is no Machine option, status bit 86 is not read, and the CD console's menu lines are left out (Load disc,
+# Storage card, its Load Boot ROM, Storage card In/Out, Test station bit, CD speed). The FZ-35S's slots keep their numbers:
+# DVD-ROM drive 3, Battery RAM 2, Hard disk 4, Load Boot ROM index 0 (games/3DOM2/boot.rom). The CD console's logic stays in
+# the source. For the combined build (the OSD's Machine option, taken at reset, picks the machine) put a second # before
+# the M2_FZ35_ONLY line below (tools/build.py leaves a ## line commented). The two machines:
+#  - the CD console: the CD drive's logic is the host's (M2_CDPORT: rtl/m2_cdport.sv in the CDE, the host link version 2,
+#    hps/m2hostd/PROTOCOL.md). The storage card is in the core (M2_CARD_CORE: rtl/m2_card.sv): its 128 KB image is the OSD's
+#    "Storage card" file (image 1, picked once and remembered), held in DDR3 and written back to the SD card when the OSD
+#    opens, as other console cores keep their saves.
+#  - the Panasonic FZ-35S: its "M2X" board in place of the LCCD drive (M2_FZ35, rtl/m2_m2x.sv): its IDE controller at
+#    0x35000000 is MiSTer's shared IDE core (rtl/ide.v with rtl/hps_ext.v, as ao486 has them), and Main serves the drives
+#    through the EXT_BUS: the DVD-ROM drive (ATAPI, the master, slot 3) and a hard disk (the slave, slot 4). Its 128 KB
+#    battery RAM (M2XSRAM) is the "Battery RAM" file (slot 2), in the core as the card is (rtl/m2_card.sv). Its boot ROM
+#    (M2OS 3.4) is loaded from the OSD.
+# 32-bit pixels (no TE_NO_FB32), the Triangle Engine's mip-map level choice (TE_MIPMAP) and quasi-trilinear filtering
+# (TE_QTRI), the CPUs' caches fixed at 8 KB (PPC_CACHE_KB: no OSD size option), the Z buffer in the SDRAM board's memory
+# (Z_SDRAM), 480p as an OSD option (VDU_P480: 480i the default, CRT Adjust in 480i only), and Battle Tryst's CD streaming,
+# MPEG unit and compressed texture loads. The request to DDR3 goes through a register, a clock later (DDR_REQ_REG,
+# rtl/m2_boot.sv). Needs the modified Main (MiSTer.ini [3DOM2] main=): it serves the IDE drives (and, in the combined build,
+# the CD drive and the disc images); no card code in Main. Seed 13 (it met setup in a fit of the combined build; seed 9 did
+# too. The FZ-35S-alone build is not yet fitted)
+#set_global_assignment -name VERILOG_MACRO "M2_CONSOLE=1"
+#set_global_assignment -name VERILOG_MACRO "TE_MIPMAP=1"
+#set_global_assignment -name VERILOG_MACRO "PPC_CACHE_KB=8"
+#set_global_assignment -name VERILOG_MACRO "Z_SDRAM=1"
+#set_global_assignment -name VERILOG_MACRO "CD_STREAM=1"
+#set_global_assignment -name VERILOG_MACRO "MPEG_CTL=1"
+#set_global_assignment -name VERILOG_MACRO "MPEG_HPS=1"
+#set_global_assignment -name VERILOG_MACRO "NO_GUN_BOARD=1"
+#set_global_assignment -name VERILOG_MACRO "PPC_REGS_BRAM=1"
+#set_global_assignment -name VERILOG_MACRO "TE_COMPRESSED=1"
+#set_global_assignment -name VERILOG_MACRO "TE_QTRI=1"
+#set_global_assignment -name VERILOG_MACRO "M2_CDPORT=1"
+#set_global_assignment -name VERILOG_MACRO "VDU_P480=1"
+#set_global_assignment -name VERILOG_MACRO "M2_3DOM2=1"
+#set_global_assignment -name VERILOG_MACRO "M2_CARD_CORE=1"
+#set_global_assignment -name VERILOG_MACRO "M2_FZ35=1"
+#set_global_assignment -name VERILOG_MACRO "DDR_REQ_REG=1"
+#set_global_assignment -name VERILOG_MACRO "M2_BOTH=1"
+#set_global_assignment -name VERILOG_MACRO "M2_FZ35_ONLY=1"
+#set_global_assignment -name SEED 13
+
 # Hell Night's build: the default build (the YMZ280B and the guns) with the Z buffer in the SDRAM board's memory, as High Res draws
 # 512 x 384 and its Z buffer (384 KB) is larger than block RAM holds. Its MRA's board byte sets bit 4, the arcade monitor's raster and
 # High Res (rtl/m2_vtiming.sv). Its RBF goes in _Arcade/cores as KonamiM2HellNight_<date>.rbf, the name its MRA asks for. A 64 KB Z

@@ -100,6 +100,11 @@ module ppc_pipe #(
 	input  logic        dec_tick,       // decrement DEC (the bus clock / 4 on the board)
 	input  logic        dec_int_off,    // no decrementer exception: DEC counts and reads as ever (CPU 2's, rtl/m2_boot.sv)
 	input  logic        tb_tick,        // advance TB
+`ifdef M2_FZ35
+	// (the FZ-35S) a clock: the system reset exception (0x100) at the next instruction, whatever MSR[EE]: the CPU's
+	// soft reset input, as the CDE's soft reset reaches it on that board (rtl/m2_boot.sv)
+	input  logic        sreset,
+`endif
 
 	// bench: an instruction finished, its address and word, the state after it; retire2: two (ipc0_o / iop0_o the first)
 	output logic        retire,
@@ -386,6 +391,10 @@ module ppc_pipe #(
 	// path; the level a clock late changes nothing a program can see
 	logic        int_q;
 	always_ff @(posedge clk) int_q <= int_ext;
+`ifdef M2_FZ35
+	logic        sres_q;                // a system reset asked for, not yet taken
+	localparam logic [4:0] EX_SRESET = 1;
+`endif
 
 	// fetch and the instruction in X
 	logic        fo, fstop;             // a fetch is out (at fo_va); no more fetches (after a fetch fault) until a redirect
@@ -1155,7 +1164,11 @@ module ppc_pipe #(
 	begin
 		x_go = !dbg_hold || credit;
 		x_run = xstate == XS_RUN;
+`ifdef M2_FZ35
+		x_int = ((int_q || dec_irq) && msr[15]) || sres_q;
+`else
 		x_int = (int_q || dec_irq) && msr[15];
+`endif
 		// M's address clock: X's access faults, or a store covers an instruction fetched after it (which X then doesn't
 		// take)
 		a_flt = a_v && !a_tok;
@@ -1637,6 +1650,14 @@ module ppc_pipe #(
 		gh_wn <= {p == pg(op_nx[25:21]), p == pg(op_nx[15:11]), p == pg(op_nx[20:16])};
 	endtask
 
+`ifdef M2_FZ35
+	// the system reset asked for: taken as X's next instruction is (below, XS_RUN), as an external interrupt is but unmasked
+	always_ff @(posedge clk)
+		if (rst) sres_q <= 1'b0;
+		else if (sreset) sres_q <= 1'b1;
+		else if (xstate == XS_RUN && x_cons && sres_q) sres_q <= 1'b0;
+`endif
+
 	task automatic raise(input logic [4:0] e, input logic [31:0] param);
 		exc <= e;
 		exc_param <= param;
@@ -1817,6 +1838,10 @@ module ppc_pipe #(
 						credit <= 1'b0;
 						mc_ipc <= ipc;
 						mc_op <= op;
+`ifdef M2_FZ35
+						if (x_int && sres_q) raise(EX_SRESET, 32'h0);
+						else
+`endif
 						if (x_int)
 						begin
 							raise(int_q ? EX_EI : EX_DECREMENT, 32'h0);
