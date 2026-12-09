@@ -29,6 +29,12 @@ static void tick()
 	irq_q = top->intrq;
 }
 static void idle(uint64_t n);
+// (TB_NO_SEEK: a controller without the option's input, as before it, for a comparison with the option off)
+#ifdef TB_NO_SEEK
+static void set_seek(int) {}
+#else
+static void set_seek(int v) { top->seek_on = v != 0; }
+#endif
 static void wr(int reg, uint32_t v, int size)
 {
 	top->req = 1; top->we = 1; top->win = 0; top->a = reg * 2; top->size = size; top->wd = v;
@@ -72,7 +78,7 @@ int main(int argc, char **argv)
 	if (const char *v = getenv("DVD")) fm.cd_path = v;
 	if (getenv("NOBE")) fm.opt_be = false;
 	const int seek_env = getenv("SEEK") ? atoi(getenv("SEEK")) : 1;
-	top->seek_on = seek_env != 0;
+	set_seek(seek_env);
 	if (!fm.open()) return 1;
 
 	top->rst = 1; idle(16); top->rst = 0;
@@ -93,7 +99,7 @@ int main(int argc, char **argv)
 		if (sscanf(line, "%lu %lu %llu %x %d %d %d %d", &lba, &cnt, &gap, &op, &w32, &err, &abort, &opt) < 2) continue;
 		if (opt < 0) opt = seek_env != 0;
 		idle(gap);
-		top->seek_on = opt != 0;
+		set_seek(opt);
 		wr(6, 0xa0, 1); wr(1, 0, 1); wr(4, 0x00, 1); wr(5, 0x80, 1); wr(7, 0xa0, 1);
 		uint8_t st = 0;
 		for (int i = 0; i < 1000000; i++) { st = rd8(14); if (!(st & 0x80) && (st & 0x08)) break; idle(POLL); }
@@ -111,7 +117,7 @@ int main(int argc, char **argv)
 		idle(30);   // (the host's 400 ns before it reads the status, as ATA asks)
 		uint64_t notbsy = 0, words = 0;
 		int phases = 0, got_err = 0;
-		if (opt == 2) { idle(100000); top->seek_on = 0; }
+		if (opt == 2) { idle(100000); set_seek(0); }
 		if (abort)
 		{
 			idle(100000);
