@@ -1,0 +1,10 @@
+# lba count [gap op w32 err abort]: READ(12), READ CD, packets in 32-bit writes, a hold cut by DEVICE RESET, and with NOBE=1 a
+# READ CD that Main answers with ERR (run cases.txt without NOBE, cases_err.txt with it)
+1000 1
+2000 1 0 a8
+4000 2 0 be
+4002 1 0 28 1
+9000 1 0 a8 1
+12000 1 0 28 0 0 1
+12001 1
+300 1

@@ -5,6 +5,8 @@ Two references, each run on the same reads and the same clocks:
         for the first read or one that goes on from the last; otherwise seek_us(lba - last start), plus 200 ms when more
         than 10 s passed since the last read was done; rounded to ms
   table the cheap table the core uses (ticks of 2^16 clocks), the same decisions
+A read Main answers with ERR waits for nothing and is not "the last read" (as the old rule for no disc); an aborted read
+(DEVICE RESET during the hold) counts as the last read, and has no hold to compare.
 The core's hold = the packet's last word to the interrupt (and to the first status poll without BSY); it is at least
 Main's own answer time, so reads without a hold show that instead.
 '''
@@ -47,15 +49,19 @@ def main(path):
     reads = []
     for line in open(path):
         m = re.match(r'R (\d+) lba (\d+) cnt (\d+) pk (\d+) irq (\d+) notbsy (\d+)', line)
-        if m: reads.append(tuple(int(x) for x in m.groups()))
+        e = re.search(r' err (\d) abort (\d)', line)
+        if m: reads.append(tuple(int(x) for x in m.groups()) + ((int(e.group(1)), int(e.group(2))) if e else (0, 0)))
     known = False; plba = pend = 0; done_ms = 0.0       # (rule)
     tknown = False; tplba = tpend = 0; tdone = 0          # (table: the core's decisions, in clocks)
     tot_core = tot_rule = tot_tab = 0.0
     worst_rule = worst_tab = (0.0, None)
     nheld = 0
     print('  i      lba  cnt      d   rule ms  table ms   core irq  core !BSY  core-rule  core-table')
-    for i, lba, cnt, pk, irq, nb in reads:
+    for i, lba, cnt, pk, irq, nb, err, ab in reads:
         now = pk / CLK * 1000.0
+        if err:
+            print('%3d %8d %4d  (ERR: no hold, not the last read; packet to interrupt %.3f ms)' % (i, lba, cnt, (irq - pk) / CLK * 1000.0))
+            continue
         # the rule
         rule = 0
         if cnt:
@@ -77,7 +83,10 @@ def main(path):
             tknown = True; tplba = lba; tpend = lba + cnt
         core = (irq - pk) / CLK * 1000.0
         cnb = (nb - pk) / CLK * 1000.0
-        tdone = irq
+        tdone = irq if not ab else pk
+        if ab:
+            print('%3d %8d %4d  (aborted by DEVICE RESET: rule %.2f ms, table %.2f ms; status without BSY %.3f ms after the packet)' % (i, lba, cnt, rule, tab, cnb))
+            continue
         if rule or tab:
             nheld += 1
             tot_core += core; tot_rule += rule; tot_tab += tab
@@ -85,7 +94,7 @@ def main(path):
             if abs(er) > abs(worst_rule[0]): worst_rule = (er, i)
             if abs(et) > abs(worst_tab[0]): worst_tab = (et, i)
             print('%3d %8d %4d %6d %9.2f %9.2f %10.3f %10.3f %10.3f %11.3f' % (i, lba, cnt, d, rule, tab, core, cnb, er, et))
-    unheld = [(irq - pk) / CLK * 1000.0 for i, lba, cnt, pk, irq, nb in reads]
+    unheld = [(irq - pk) / CLK * 1000.0 for i, lba, cnt, pk, irq, nb, err, ab in reads if not ab]
     print('%d reads, %d with a seek time; over those: core %.2f ms, rule %.2f ms, table %.2f ms' % (len(reads), nheld, tot_core, tot_rule, tot_tab))
     print('worst core - rule %.3f ms (read %s); worst core - table %.3f ms (read %s)' % (worst_rule[0], worst_rule[1], worst_tab[0], worst_tab[1]))
     print('all reads, packet to interrupt: total %.2f ms, max %.3f ms' % (sum(unheld), max(unheld)))

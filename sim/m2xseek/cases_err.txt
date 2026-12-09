@@ -1,0 +1,5 @@
+# run with NOBE=1: the READ CD at 3000 is answered with ERR at once (no hold) and is not the last read, so the READ(10)
+# at 3000 after it seeks from 1000
+1000 1
+3000 1 0 be 0 1
+3000 1
