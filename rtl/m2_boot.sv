@@ -158,6 +158,8 @@ module m2_boot #(
 	output logic [15:0] ext_out,
 	// (the machine, taken at reset: 0 the CD console, 1 the FZ-35S. Every difference between the two machines follows it)
 	input  logic        fz35,
+	// the OSD's "DVD-ROM seek time": the FZ-35S drive's seek and read times (rtl/m2_m2x.sv)
+	input  logic        fz35_seek,
 `endif
 `endif
 
@@ -1160,7 +1162,7 @@ module m2_boot #(
 		.pre(fz35 && n_req && c_u_pa[n_s][31:5] == 27'h1a80000 && !c_u_we[n_s]), .pre_a(c_u_pa[n_s][4:0]),
 		.req(u_req && u_ide), .we(u_we), .win(u_pa[22]), .a(u_pa[4:0]), .size(u_size), .wd(u_wdata[31:0]), .rd(m2x_rd),
 		.ata_rd(cd_rd), .ata_wr(cd_wr), .ata_wd(cd_wd), .ata_valid(cd_valid), .ata_d(cd_d), .intrq(m2x_intrq), .slave(m2x_slave),
-		.ext_ctl, .ext_in, .ext_oe, .ext_out
+		.ext_ctl, .ext_in, .ext_oe, .ext_out, .seek_on(fz35_seek)
 	);
 	always_ff @(posedge clk) if (u_req) a_ide <= u_ide && !u_we;
 	assign ide_hold = u_req && u_ide;

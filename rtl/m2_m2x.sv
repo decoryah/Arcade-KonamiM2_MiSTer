@@ -50,7 +50,9 @@ module m2_m2x (
 	input  logic [2:0]  ext_ctl,
 	input  logic [15:0] ext_in,
 	output logic        ext_oe,
-	output logic [15:0] ext_out
+	output logic [15:0] ext_out,
+
+	input  logic        seek_on         // the OSD's "DVD-ROM seek time": the drive's seek and read times (below)
 );
 	// ---- Main's side: hps_ext (EXT_BUS commands 0x61 write, 0x62 read, 0x63 the requests), the IDE core at 0xF000 ----------
 	wire  [35:0] bus;
@@ -63,20 +65,14 @@ module m2_m2x (
 	logic [2:0]  request;
 	logic [1:0]  drive_en;
 	wire         sel = ext_addr[15:8] == 8'hf0;
-`ifdef M2_FZ35_SEEK
-	logic        sk_held;           // (the seek time below: Main's answer is held, so its request reads 0)
-`endif
+	logic        sk_held;           // (the drive's times below: Main's answer is held, so its request reads 0)
 	// verilator lint_off PINCONNECTEMPTY
 	hps_ext hps_ext
 	(
 		.clk_sys(clk), .EXT_BUS(bus),
 		.ext_din(sel ? mgmt_q : 16'h0), .ext_dout(ext_dout), .ext_addr(ext_addr), .ext_rd(ext_rd), .ext_wr(ext_wr),
 		.cdda_req(1'b0), .cdda_wr(), .cdda_dout(),
-`ifdef M2_FZ35_SEEK
 		.ext_midi(), .ext_req({5'd0, sk_held ? 3'd0 : request}), .ext_hotswap(2'b00)
-`else
-		.ext_midi(), .ext_req({5'd0, request}), .ext_hotswap(2'b00)
-`endif
 	);
 	// verilator lint_on PINCONNECTEMPTY
 
@@ -85,28 +81,18 @@ module m2_m2x (
 	logic        io_rd, io_wr, io_32;
 	logic [31:0] io_d, io_q;
 	logic        irq;
-`ifdef M2_FZ35_SEEK
 	logic        sk_drq, sk_rp, sk_rp_q, sk_block;
 	logic [15:0] sk_wd;
-`endif
 	// verilator lint_off PINCONNECTEMPTY
 	ide ide
 	(
 		.clk(clk), .rst_n(!rst),
-`ifdef M2_FZ35_SEEK
 		.irq(irq), .drq(sk_drq), .use_fast(1'b0), .no_data(), .drive_en(drive_en),
-`else
-		.irq(irq), .drq(), .use_fast(1'b0), .no_data(), .drive_en(drive_en),
-`endif
 		.io_address(io_a), .io_read(io_rd), .io_readdata(io_q), .io_write(io_wr), .io_writedata(io_d), .io_32(io_32), .io_wait(),
 		.request(request),
-`ifdef M2_FZ35_SEEK
 		// (the held write goes in as Main's would: address 5, and address 5 the clock after, for the core's buffer pointer)
 		.mgmt_address(sk_rp || sk_rp_q ? 4'd5 : ext_addr[3:0]), .mgmt_write(sk_rp || (ext_wr && sel && !sk_block)),
 		.mgmt_writedata(sk_rp ? sk_wd : ext_dout), .mgmt_read(ext_rd && sel),
-`else
-		.mgmt_address(ext_addr[3:0]), .mgmt_write(ext_wr && sel), .mgmt_writedata(ext_dout), .mgmt_read(ext_rd && sel),
-`endif
 		.mgmt_readdata(mgmt_q)
 	);
 	// verilator lint_on PINCONNECTEMPTY
@@ -154,16 +140,19 @@ module m2_m2x (
 		q_four ? {q_reg, 8'hff, q_next, 8'hff} : {2{q_reg, 8'hff}};
 	assign ata_d = sw(io_q[15:0]);
 
-`ifdef M2_FZ35_SEEK
-	// ---- the DVD-ROM drive's seek time (a test build's) -------------------------------------------------------------------
-	// Main answers a read at once; the FZ-35S's drive first seeks. For READ(10), READ(12) and READ CD with a count, a read
-	// that does not go on from the last one (its start within the last read's blocks and its end not past them, or its start
-	// at the last one's end) holds Main's answer to its first data phase, the write of management address 5 (status and
-	// interrupt), until the seek time from the packet's last word is up; then that write goes to the IDE core. Main's
-	// writes of addresses 0-4 go through at once (the status stays BSY meanwhile, and a host reads them after BSY drops);
-	// its request reads 0 while the write is held, so it does not answer again. The seek time comes from a table on the
-	// distance's leading one and the bit after it, in ticks of 2^16 clocks (0.983 ms); 200 ms more when the drive was idle
-	// for 10 s. No hold for the first read after a reset, an answer with ERR, or anything but a packet command.
+	// ---- the DVD-ROM drive's seek and read times (the OSD's "DVD-ROM seek time", seek_on) ---------------------------------
+	// Main answers a read at once; the FZ-35S's drive first seeks, and a read that needs no seek still takes its time. With
+	// seek_on, for READ(10), READ(12) and READ CD with a count, Main's answer to the first data phase, its write of
+	// management address 5 (status and interrupt), is held until the drive's time from the packet's last word is up; then
+	// that write goes to the IDE core. Main's writes of addresses 0-4 go through at once (the status stays BSY meanwhile,
+	// and a host reads them after BSY drops); its request reads 0 while the write is held, so it does not answer again.
+	//  - a read that does not go on from the last one (its start within the last read's blocks and its end not past them,
+	//    or its start at the last one's end): the seek time, from a table on the distance's leading one and the bit after
+	//    it, in ticks of 2^16 clocks (0.983 ms): the median of the times measured on an FZ-35S; 200 ms more when the drive
+	//    was idle for 10 s
+	//  - any other read (and the first after a reset): 53,248 clocks (0.799 ms), under the shortest measured 1-block read
+	// An answer with ERR is never held. A command, a soft reset or a reset ends a hold; seek_on off lets a held answer go
+	// at once. With seek_on off nothing is held and the controller is as without this block.
 	wire         sk_cmd = io_wr && io_a == 4'd7;                     // (a command: ends anything going on)
 	wire         sk_srst = io_wr && io_a == 4'd14 && io_d[2];
 	wire         sk_a5 = ext_wr && sel && ext_addr[3:0] == 4'd5;    // (Main's answer)
@@ -195,13 +184,15 @@ module m2_m2x (
 	wire         sk_seek = sk_rd && sk_known && (sk_idl || !sk_next);   // (this read waits)
 	logic        sk_armed;                  // a read's first answer not yet come
 	logic        sk_q;
-	wire         sk_wait = sk_st != 2'd0 || sk_hold != 9'd0;
+	logic        sk_min;                    // a read that needs no seek: its time is running
+	wire         sk_wait = seek_on && (sk_st != 2'd0 || sk_hold != 9'd0 || sk_min);
 	wire         sk_quiet = !ext_ctl[2] && !ext_ctl[1] && !ext_wr && !ext_rd && !sk_q;   // (no EXT_BUS transfer, now or a clock ago)
 	assign sk_block = sk_a5 && sk_armed && sk_wait && !ext_dout[8];
 	assign sk_rp = sk_held && !sk_wait && sk_quiet && !sk_cmd && !sk_srst;
 
 	// the time for distance a (blocks), in ticks: by a's leading one (p) and the bit after it; a backward distance under 16
-	// has its own entries. From the drive's measured table (forward 0-2: 13.2 ms ... 300,000 or more: 145.24 ms).
+	// has its own entries. The median measured at the distances in the entry less a 1-block read (0.90 ms), or between
+	// the measured distances on a log scale (forward 0-2: 14.3 ms ... 300,000 or more: 156.3 ms).
 	logic [4:0]  sk_p;
 	logic        sk_nb;
 	logic [7:0]  sk_tab;
@@ -210,17 +201,16 @@ module m2_m2x (
 		sk_p = 5'd0; sk_nb = 1'b0;
 		for (int i = 1; i < 22; i++) if (sk_a[i]) begin sk_p = 5'(i); sk_nb = sk_a[i - 1]; end
 		case ({sk_neg && sk_p < 5'd4, sk_p, sk_nb})
-			7'h00: sk_tab = 8'd13; 7'h02: sk_tab = 8'd13; 7'h03: sk_tab = 8'd12; 7'h04: sk_tab = 8'd11; 7'h05: sk_tab = 8'd10;
-			7'h06: sk_tab = 8'd10; 7'h07: sk_tab = 8'd9;  7'h08: sk_tab = 8'd9;  7'h09: sk_tab = 8'd9;  7'h0a: sk_tab = 8'd10;
-			7'h0b: sk_tab = 8'd10; 7'h0c: sk_tab = 8'd12; 7'h0d: sk_tab = 8'd13; 7'h0e: sk_tab = 8'd15; 7'h0f: sk_tab = 8'd17;
-			7'h10: sk_tab = 8'd18; 7'h11: sk_tab = 8'd16; 7'h12: sk_tab = 8'd15; 7'h13: sk_tab = 8'd14; 7'h14: sk_tab = 8'd16;
-			7'h15: sk_tab = 8'd20; 7'h16: sk_tab = 8'd24; 7'h17: sk_tab = 8'd30; 7'h18: sk_tab = 8'd37; 7'h19: sk_tab = 8'd44;
-			7'h1a: sk_tab = 8'd49; 7'h1b: sk_tab = 8'd52; 7'h1c: sk_tab = 8'd54; 7'h1d: sk_tab = 8'd58; 7'h1e: sk_tab = 8'd63;
-			7'h1f: sk_tab = 8'd70; 7'h20: sk_tab = 8'd82; 7'h21: sk_tab = 8'd93; 7'h22: sk_tab = 8'd102; 7'h23: sk_tab = 8'd121;
-			7'h24: sk_tab = 8'd141;
-			7'h40: sk_tab = 8'd11; 7'h42: sk_tab = 8'd10; 7'h43: sk_tab = 8'd10; 7'h44: sk_tab = 8'd10; 7'h45: sk_tab = 8'd9;
-			7'h46: sk_tab = 8'd9;  7'h47: sk_tab = 8'd9;
-			default: sk_tab = 8'd148;
+			7'h00: sk_tab = 8'd15; 7'h02: sk_tab = 8'd15; 7'h03: sk_tab = 8'd16; 7'h04: sk_tab = 8'd17; 7'h05: sk_tab = 8'd17;
+			7'h06: sk_tab = 8'd18; 7'h07: sk_tab = 8'd17; 7'h08: sk_tab = 8'd16; 7'h09: sk_tab = 8'd18; 7'h0a: sk_tab = 8'd19;
+			7'h0b: sk_tab = 8'd20; 7'h0c: sk_tab = 8'd20; 7'h0d: sk_tab = 8'd20; 7'h0e: sk_tab = 8'd20; 7'h0f: sk_tab = 8'd20;
+			7'h10: sk_tab = 8'd19; 7'h11: sk_tab = 8'd22; 7'h12: sk_tab = 8'd24; 7'h13: sk_tab = 8'd26; 7'h14: sk_tab = 8'd28;
+			7'h15: sk_tab = 8'd30; 7'h16: sk_tab = 8'd34; 7'h17: sk_tab = 8'd37; 7'h18: sk_tab = 8'd43; 7'h19: sk_tab = 8'd50;
+			7'h1a: sk_tab = 8'd56; 7'h1b: sk_tab = 8'd58; 7'h1c: sk_tab = 8'd59; 7'h1d: sk_tab = 8'd67; 7'h1e: sk_tab = 8'd74;
+			7'h1f: sk_tab = 8'd79; 7'h20: sk_tab = 8'd90; 7'h21: sk_tab = 8'd96; 7'h22: sk_tab = 8'd117; 7'h23: sk_tab = 8'd126;
+			7'h40: sk_tab = 8'd18; 7'h42: sk_tab = 8'd23; 7'h43: sk_tab = 8'd22; 7'h44: sk_tab = 8'd20; 7'h45: sk_tab = 8'd19;
+			7'h46: sk_tab = 8'd18; 7'h47: sk_tab = 8'd17;
+			default: sk_tab = 8'd159;
 		endcase
 	end
 
@@ -269,9 +259,11 @@ module m2_m2x (
 		if (sk_st == 2'd2)
 		begin
 			sk_hold <= sk_seek ? {1'b0, sk_tab} + (sk_idl ? 9'd203 : 9'd0) : 9'd0;
-			if (sk_seek) sk_pre <= 16'd0;  // (the ticks from here; a packet that waits for nothing leaves them alone)
+			sk_min <= sk_rd && !sk_seek;
+			if (sk_rd) sk_pre <= 16'd0;    // (the ticks from here; a packet that is no read leaves them alone)
 			sk_st <= 2'd0;
 		end
+		if (sk_min && sk_pre[15] && sk_pre[14] && sk_pre[12]) sk_min <= 1'b0;    // (0xD000 clocks: 0.799 ms)
 
 		// Main's answer: the read's first one is held while the time runs (an answer with ERR never is). (Main cannot answer
 		// within the two clocks of sk_st: it reads the packet over the EXT_BUS first.)
@@ -287,11 +279,10 @@ module m2_m2x (
 		if (sk_cmd || sk_srst || rst)
 		begin
 			sk_pk <= sk_cmd && io_d[7:0] == 8'ha0 && !rst; sk_wc <= 3'd0;
-			sk_armed <= 1'b0; sk_held <= 1'b0; sk_st <= 2'd0; sk_hold <= 9'd0;
+			sk_armed <= 1'b0; sk_held <= 1'b0; sk_st <= 2'd0; sk_hold <= 9'd0; sk_min <= 1'b0;
 		end
 		if (rst) begin sk_known <= 1'b0; sk_idle <= 14'd0; end
 	end
-`endif
 
 `ifdef VERILATOR
 	// (the bench, +idelog: every access, a read's word in its answer clock)
@@ -329,7 +320,6 @@ module m2_m2x (
 			if (!data && size != 4'd1 && !seen[2]) begin $display("M2X: a %0d-byte access to IDE register %0d", size, a[4:1]); seen[2] <= 1'b1; end
 			if (!data && a[0] && !seen[3]) begin $display("M2X: an IDE register at an odd address (%02x)", a); seen[3] <= 1'b1; end
 		end
-`ifdef M2_FZ35_SEEK
 	// (+seeklog: each packet, its time, Main's answer, the interrupt and the first status read without BSY after it)
 	logic sk_lg_bsy;
 	wire  sk_log = $test$plusargs("seeklog");
@@ -339,7 +329,7 @@ module m2_m2x (
 		if (sk_log && sk_st == 2'd2)
 			$display("SEEK %0d calc op %0d lba %0d cnt %0d rd %0d known %0d next %0d idle %0d a %0d neg %0d tab %0d", lg_clk,
 				{sk_28, sk_a8, sk_be}, sk_lba, sk_cnt, sk_rd, sk_known, sk_next, sk_idl, sk_a, sk_neg, sk_tab);
-		if (sk_log && sk_st == 2'd0 && $past(sk_st) == 2'd2) $display("SEEK %0d hold %0d", lg_clk, sk_hold);
+		if (sk_log && sk_st == 2'd0 && $past(sk_st) == 2'd2) $display("SEEK %0d hold %0d min %0d on %0d", lg_clk, sk_hold, sk_min, seek_on);
 		if (sk_log && sk_a5 && sk_armed) $display("SEEK %0d answer %04x %s", lg_clk, ext_dout, sk_block ? "held" : "passed");
 		if (sk_log && sk_rp) $display("SEEK %0d replay", lg_clk);
 		if (sk_log && irq && !lg_irq) $display("SEEK %0d irq", lg_clk);
@@ -348,7 +338,6 @@ module m2_m2x (
 			$display("SEEK %0d notbsy %02x", lg_clk, rd[31:24]); sk_lg_bsy <= 1'b0;
 		end
 	end
-`endif
 `endif
 endmodule
 `endif

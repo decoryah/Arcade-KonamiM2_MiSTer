@@ -1,7 +1,8 @@
-// tb_m2xseek.cpp: rtl/m2_m2x.sv with M2_FZ35_SEEK alone, Main's IDE drives modeled on the EXT_BUS (sim/m2boot/fz35_main.h),
-// and a host that makes PACKET reads as a list says (file: "lba count [gap_clocks [op [w32 [err [abort]]]]]" a line: op the
+// tb_m2xseek.cpp: rtl/m2_m2x.sv alone, its drive times (seek_on, the OSD's "DVD-ROM seek time") on unless SEEK=0,
+// Main's IDE drives modeled on the EXT_BUS (sim/m2boot/fz35_main.h), and a host that makes PACKET reads as a list says (file: "lba count [gap_clocks [op [w32 [err [abort [opt]]]]]]" a line: op the
 // opcode in hex, 28 / a8 / be; w32 1: the packet in 32-bit writes; err 1: Main is to answer with ERR; abort 1: 1.5 ms after
-// the packet the host writes DEVICE RESET, and the read has no data). NOBE=1: Main without READ CD. Each read: device, features,
+// the packet the host writes DEVICE RESET, and the read has no data; opt the option for this read: 0 off, 1 on, 2 on and
+// turned off 1.5 ms after the packet; without it SEEK's). NOBE=1: Main without READ CD. Each read: device, features,
 // byte count, command A0, the packet when DRQ comes, then the data phases. Printed for each read: the clock of the packet's
 // last word, of the interrupt's rise, and of the first alternate status read with BSY clear (a poll every POLL clocks).
 #include "Vm2_m2x.h"
@@ -70,6 +71,8 @@ int main(int argc, char **argv)
 	fm.now = []() { return double(cyc) / 66666667.0; };
 	if (const char *v = getenv("DVD")) fm.cd_path = v;
 	if (getenv("NOBE")) fm.opt_be = false;
+	const int seek_env = getenv("SEEK") ? atoi(getenv("SEEK")) : 1;
+	top->seek_on = seek_env != 0;
 	if (!fm.open()) return 1;
 
 	top->rst = 1; idle(16); top->rst = 0;
@@ -86,9 +89,11 @@ int main(int argc, char **argv)
 	{
 		unsigned long long gap = 0;
 		unsigned op = 0x28;
-		int w32 = 0, err = 0, abort = 0;
-		if (sscanf(line, "%lu %lu %llu %x %d %d %d", &lba, &cnt, &gap, &op, &w32, &err, &abort) < 2) continue;
+		int w32 = 0, err = 0, abort = 0, opt = -1;
+		if (sscanf(line, "%lu %lu %llu %x %d %d %d %d", &lba, &cnt, &gap, &op, &w32, &err, &abort, &opt) < 2) continue;
+		if (opt < 0) opt = seek_env != 0;
 		idle(gap);
+		top->seek_on = opt != 0;
 		wr(6, 0xa0, 1); wr(1, 0, 1); wr(4, 0x00, 1); wr(5, 0x80, 1); wr(7, 0xa0, 1);
 		uint8_t st = 0;
 		for (int i = 0; i < 1000000; i++) { st = rd8(14); if (!(st & 0x80) && (st & 0x08)) break; idle(POLL); }
@@ -106,6 +111,7 @@ int main(int argc, char **argv)
 		idle(30);   // (the host's 400 ns before it reads the status, as ATA asks)
 		uint64_t notbsy = 0, words = 0;
 		int phases = 0, got_err = 0;
+		if (opt == 2) { idle(100000); top->seek_on = 0; }
 		if (abort)
 		{
 			idle(100000);
@@ -129,9 +135,9 @@ int main(int argc, char **argv)
 			words += bc / 2;
 			phases++;
 		}
-		printf("R %d lba %lu cnt %lu pk %llu irq %llu notbsy %llu words %llu phases %d op %02x w32 %d err %d abort %d\n", n, lba,
-			cnt, (unsigned long long)pk, (unsigned long long)irq_at, (unsigned long long)notbsy, (unsigned long long)words, phases,
-			op, w32, got_err, abort);
+		printf("R %d lba %lu cnt %lu pk %llu irq %llu notbsy %llu words %llu phases %d op %02x w32 %d err %d abort %d opt %d\n", n,
+			lba, cnt, (unsigned long long)pk, (unsigned long long)irq_at, (unsigned long long)notbsy, (unsigned long long)words,
+			phases, op, w32, got_err, abort, opt);
 		if (got_err != err) { printf("FAIL: read %d: ERR %d, expected %d\n", n, got_err, err); fails++; }
 		if (words != ((err || abort) ? 0 : cnt * 1024)) { printf("FAIL: read %d: %llu words\n", n, (unsigned long long)words); fails++; }
 		n++;

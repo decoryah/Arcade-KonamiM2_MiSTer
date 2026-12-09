@@ -198,6 +198,9 @@ localparam CONF_STR = {
 	"P1O[4],SDRAM read timing,Normal,Late;",  // (the Z buffer's: its read data a clock later, for a module that answers slowly)
 `endif
 	"P1O[7],CPU 2 DEC interrupt,Off,On;",  // (off: the M2 OS's slave-decrementer race can't start; see the README)
+`ifdef M2_FZ35
+	"h8P1O[89],DVD-ROM seek time,Off,On;",  // (the FZ-35S's: On holds each read's answer for the drive's seek or read time, rtl/m2_m2x.sv; Off, the default: answered at once. Bit 89: no build has used it)
+`endif
 `ifndef M2_CONSOLE
 	// (the MRA's switches, for the Konami I/O board; the console has neither)
 	"DIP;",
@@ -654,7 +657,7 @@ m2_boot #(.TICK(8)) u_boot
 `endif
 `ifdef M2_FZ35
 	.ext_ctl(EXT_BUS[35:33]), .ext_in(EXT_BUS[31:16]), .ext_oe(EXT_BUS[32]), .ext_out(EXT_BUS[15:0]),
-	.fz35(fz35),
+	.fz35(fz35), .fz35_seek(status[89]),
 `endif
 `endif
 	.in_p6({13'h1fff, ~status[3], 2'b11}),

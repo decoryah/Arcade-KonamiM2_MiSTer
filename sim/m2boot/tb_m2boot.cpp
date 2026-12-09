@@ -142,6 +142,10 @@ int main(int argc, char **argv)
 	// TSTATION=0: Off, the stock console
 	t.tstation = !(getenv("TSTATION") && atoi(getenv("TSTATION")) == 0);
 #endif
+#ifdef M2_FZ35
+	// the OSD's "DVD-ROM seek time" (rtl/m2_m2x.sv): Off, the default; SEEK=1 On
+	t.fz35_seek = getenv("SEEK") && atoi(getenv("SEEK")) != 0;
+#endif
 #ifdef M2_BOTH
 	// the combined console build: FZ35=1 the FZ-35S, else the CD console (the OSD's Machine option)
 	t.fz35 = getenv("FZ35") && atoi(getenv("FZ35")) != 0;
