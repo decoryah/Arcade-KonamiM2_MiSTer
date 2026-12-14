@@ -124,8 +124,9 @@ localparam CONF_STR = {
 	// (the boot ROM, one for each machine, each remembered (C) under its own menu index; only the selected machine's line
 	// is shown. The core keeps both, the Machine option picks the one the M2 runs (rtl/m2_boot.sv). The FZ-35S's: index
 	// 0, h8, its default file games/3DOM2/boot.rom. The CD console's: index 6, H8, its default file games/3DOM2/boot1.rom
-	// (index 0x40, Main's second boot file); DE* is rom.m2.16.debug, the development ROM, which runs from a RAM image the
-	// modified Main sends after it (index 5: the ROM and games/3DOM2/dbinfo.16m). After the discs and the save files: a
+	// (index 0x40, Main's second boot file); DE* is rom.m2.16.debug, the development ROM, which runs from a RAM image
+	// downloaded after it (index 5: the ROM and games/3DOM2/dbinfo.16m). The CD console's line is the combined build's
+	// only: M2_FZ35_ONLY has the FZ-35S's line alone, and Main sends it no RAM image. After the discs and the save files: a
 	// ROM is picked once)
 	"h8FC0,BIN,Load Boot ROM;",
 `ifndef M2_FZ35_ONLY

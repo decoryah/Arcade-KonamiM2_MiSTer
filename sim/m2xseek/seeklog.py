@@ -1,4 +1,4 @@
-r'''seeklog.py LOG: the m2boot bench's +seeklog lines (rtl/m2_m2x.sv, M2_FZ35_SEEK) as check.py's "R ..." lines: each read
+r'''seeklog.py LOG: the m2boot bench's +seeklog lines (rtl/m2_m2x.sv) as check.py's "R ..." lines: each read
 packet (rd 1) with its packet clock, its first interrupt and its first status read without BSY. Packets that are not reads
 are left out (they wait for nothing). Run: python3 seeklog.py out.log > reads.log; python3 check.py reads.log'''
 import re, sys

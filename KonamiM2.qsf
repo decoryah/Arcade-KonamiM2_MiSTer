@@ -113,8 +113,8 @@ set_global_assignment -name VERILOG_MACRO "DSPP_FAST=1"
 
 # The M2 console as 3DOM2, a MiSTer console core: the base machine without Konami's boards (M2_CONSOLE: no M48T58, Konami
 # I/O, ATAPI drive or CD audio; their addresses read 0). Its CONF_STR name is 3DOM2 (M2_3DOM2), so it goes in _Console as
-# 3DOM2_<date>.rbf with no MRA and Main's folder for it is games/3DOM2; "Load Boot ROM" (the modified Main sends the RAM image
-# after it); the board byte fixed (the development card, 2 x 8 MB). The design has two machines (M2_BOTH: each difference
+# 3DOM2_<date>.rbf with no MRA and Main's folder for it is games/3DOM2; "Load Boot ROM" (the FZ-35S-only build: Main sends no RAM
+# image after it); the board byte fixed (the development card, 2 x 8 MB). The design has two machines (M2_BOTH: each difference
 # between them follows one bit, fz35). This build is the FZ-35S alone (M2_FZ35_ONLY, KonamiM2.sv): the bit is fixed at
 # FZ-35S, there is no Machine option, status bit 86 is not read, and the CD console's menu lines are left out (Load disc,
 # Storage card, its Load Boot ROM, Storage card In/Out, Test station bit, CD speed). The FZ-35S's slots keep their numbers:
