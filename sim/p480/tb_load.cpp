@@ -302,7 +302,7 @@ static void report(const char *what, uint64_t te_clocks)
 int main(int argc, char **argv)
 {
 	Verilated::commandArgs(argc, argv);
-	std::string dir = "/mnt/c/repos/konamim2-mister/work/cap_te6/console/IB_25", shape = "ib";
+	std::string dir, shape = "ib";
 	int k = 0, p480 = 1, nfields = 0;
 	for (int i = 1; i < argc; i++)
 	{
@@ -321,6 +321,7 @@ int main(int argc, char **argv)
 	std::vector<uint8_t> te;
 	if (k >= 0)
 	{
+		if (dir.empty()) { fprintf(stderr, "tb_load: -d DIR (the TE capture's folder) is needed unless -k -1\n"); return 2; }
 		if (!load(dir + "/" + std::to_string(k) + "_ram.bin", ram, RAM_SIZE)) return 2;
 		if (!load(dir + "/" + std::to_string(k) + "_te.bin", te, 0x10000)) return 2;
 	}
