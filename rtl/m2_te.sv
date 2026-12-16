@@ -918,7 +918,7 @@ module m2_te (
 	//   P7 = fc6 * detx   S3 = P7 - dety   slope = S3 * iaria   ddx = detx * iaria
 	// The multiplier and the adder are pipelines with their own operands, asked in the same clock as the chip's set-up engine asks
 	// its FLP ADD and FLP MULT (Bulldog ASIC Specification (1995) 6.9, 6.9.6): an attribute starts every 10 clocks, three under way (j_a[0..2], a round
-	// each), a schedule that repeats (setup-scope sched3.py). A product's in fmul_r 4 clocks after it's asked for, a sum in fadd_r
+	// each), a schedule that repeats. A product's in fmul_r 4 clocks after it's asked for, a sum in fadd_r
 	// 5. The adder's operands come straight from those (fa2, fb2 taken the clock a result shows, held till the sum's asked); the
 	// multiplier's from the vertices' memory, the memory of fc0-6 and iaria (rf_b), detx (rf_a: the one value written, read 3
 	// clocks after its result) and fadd_r. Each value is the same op on the same operands as before: only when it comes moves.
@@ -1459,7 +1459,7 @@ module m2_te (
 	assign       v0_ph = w_on && px == pxe && pu && ph_need && !(serial && p_any);
 	logic [14:0] pd;                    // the last pair's D (1/16 texel)
 	logic [15:0] t0_u, t0_v, t1_u, t1_v;    // 10.6 (the texels are looked up with 10.4)
-	// The level path, the same in every build (FZ-35S, texa, texa2: 759 / 759 cells, texalib.py FIT'; at
+	// The level path, the same in every build (FZ-35S, texa, texa2: 759 / 759 cells; at
 	// LODMAX 0 it decides min or mag, so the builds without mip-maps have it too). The coordinates as SHOWN, the pair's second already
 	// the mean of its neighbours (the pair divide, below at t1), cut to 1/16 texel:
 	//   D: the pair's own step, |S(second) - S(first)|, max over u and v, not halved (texa R4, BDA 6.8.3.4.1: LOD0 from (U0[i], U1[i]));
@@ -1574,7 +1574,7 @@ module m2_te (
 
 			w_shf <= 24'(w_in) << w_lz;
 			// The reciprocal (FZ-35S, serialhw RESULTS_09.md sections 3-5, 639 / 639 cells): m, 1/w's mantissa
-			// in [1, 2); x0 = T[j] / 256 from its top 7 fraction bits (nr_rom + 128: prtable.py's table, its six entries off the rounding
+			// in [1, 2); x0 = T[j] / 256 from its top 7 fraction bits (nr_rom + 128: the measured table, its six entries off the rounding
 			// included, 128..255); m15 = m truncated to 1.15; y = 2 - m15 x0 (exact, 2^-23) cut to 20 fraction bits; x1 = floor(x0 y 2^20)
 			// / 2^20 (FZ-35S RESULTS_17.md section 1: the perspective rows 40,789 / 40,792 outside the readout's texel seam, against 40,416
 			// with y whole; the constant-1/w captures pr / pr2 / pd set 5 can't tell the two apart).

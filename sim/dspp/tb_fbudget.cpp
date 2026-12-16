@@ -3,7 +3,7 @@
 // Lua script in the emulator), one hex word per line. The DAC tick comes every clock, so the output
 // FIFO always has room: the clocks between two frame writes (0x3D7) are the program's work. No DMA; instead the FIFOs'
 // depths can be held at a value (as a model of the DSP in Python does), so that samplers do their work on samples of
-// whatever the FIFO RAM holds. Channels 16 and up don't exist in this shell yet: their samplers find nothing.
+// whatever the FIFO RAM holds.
 //
 //   tb_fbudget code.txt data.txt [frames] [fifo depth, 0 = leave them empty]
 #include "Vm2_dspp_fast.h"
