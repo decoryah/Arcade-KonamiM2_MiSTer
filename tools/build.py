@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Compile one of the core's builds with Quartus Prime Lite 17.0 (quartus_sh on the PATH) and put its RBF in releases/:
 
-  python3 tools/build.py [default|heat|tryst] [--seed N] [--date YYYYMMDD[a-z]] [--threads N] [--force]
+  python3 tools/build.py [default|heat|tryst|hellngt|polystar|3dom2] [--seed N] [--date YYYYMMDD[a-z]] [--threads N] [--force]
 
   default   releases/KonamiM2_<date>.rbf        the MRAs that ask for KonamiM2
   heat      releases/KonamiM2Heat_<date>.rbf    Heat of Eleven '98's MRA (KonamiM2.qsf's Heat of Eleven lines)
   tryst     releases/KonamiM2Tryst_<date>.rbf   Battle Tryst's MRA (KonamiM2.qsf's Battle Tryst lines)
   hellngt   releases/KonamiM2HellNight_<date>.rbf  Hell Night's MRA (KonamiM2.qsf's Hell Night lines)
+  polystar  releases/KonamiM2Polystars_<date>.rbf  Tobe! Polystars' MRA (KonamiM2.qsf's Polystars lines)
+  3dom2     releases/3DOM2_<date>.rbf           the console core (the FZ-35S), for _Console (KonamiM2.qsf's 3DOM2 lines)
 
 The repository's files (git ls-files, as they are in the working tree) are copied to build/<build>_<date>_s<seed>/, and its
 KonamiM2.qsf there gets the build's lines (uncommented, with the build's seed in place of the default's); the repository's own
@@ -29,6 +31,8 @@ BUILDS = {
     'heat': ('KonamiM2Heat', "# Heat of Eleven's build:"),
     'tryst': ('KonamiM2Tryst', "# Battle Tryst's build:"),
     'hellngt': ('KonamiM2HellNight', "# Hell Night's build:"),
+    'polystar': ('KonamiM2Polystars', "# Tobe! Polystars' build:"),
+    '3dom2': ('3DOM2', "# The M2 console as 3DOM2"),
 }
 SEED = re.compile(r'^set_global_assignment -name SEED (\d+)\s*$')
 

@@ -138,6 +138,14 @@ module m2_bus (
 	assign mpg_busy = 1'b1;
 `endif
 
+	// The console's TE sees only the 16 MB of RAM: its address bits above 23 are ignored, so a source or destination past
+	// the end wraps onto RAM from 0x40000000 (FZ-35S, colb4 RESULTS.md section 8).
+`ifdef M2_CONSOLE
+	// verilator lint_off UNUSEDSIGNAL
+	wire [31:3]  te_ga = {8'h40, te_a[23:3]};
+	// verilator lint_on UNUSEDSIGNAL
+`endif
+
 	logic        rd, we;
 	always_comb
 	begin
@@ -148,7 +156,11 @@ module m2_bus (
 			M_VDU: begin g_a = vdu_a; rd = 1'b1; we = 1'b0; g_burst = vdu_four ? 8'd4 : 8'd1; end
 			M_DSP: begin g_a = dsp_a; rd = 1'b1; we = 1'b0; g_burst = 8'd1; end
 			M_7: begin g_a = m7_a; rd = m7_rd; we = m7_we; g_burst = m7_burst; g_wd = m7_wd; g_be = m7_be; end
+`ifdef M2_CONSOLE
+			M_TE: begin g_a = te_ga; rd = te_rd; we = te_we; g_burst = te_rd ? 8'd4 : 8'd1; g_wd = te_wd; g_be = te_be; end
+`else
 			M_TE: begin g_a = te_a; rd = te_rd; we = te_we; g_burst = te_rd ? 8'd4 : 8'd1; g_wd = te_wd; g_be = te_be; end
+`endif
 			default: ;
 		endcase
 	end

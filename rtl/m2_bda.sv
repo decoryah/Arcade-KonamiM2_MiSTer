@@ -26,7 +26,10 @@ module m2_bda (
 	input  logic [31:0] wd,
 	output logic [31:0] rd,
 
-	input  logic [8:0]  vpos,           // the raster's line, from 0 where it starts being shown (20)
+	input  logic [8:0]  vpos,           // the raster's line, from 0 where it starts being shown (20; the console: 15)
+`ifdef M2_CONSOLE
+	input  logic        field,          // the raster's field (rtl/m2_vtiming.sv: 0 has 263 lines, 1 has 262): VLOC's bit 14, VDU_VLOC_VIDEOFIELD
+`endif
 	input  logic [31:0] lines,          // interrupt lines from elsewhere (level): the CDE's on EXTD4 (bit 3), and so on
 
 	output logic        ppc1_int,
@@ -44,7 +47,11 @@ module m2_bda (
 
 	// ---- the line ------------------------------------------------------------------------------------------------------
 	logic [8:0]  ln;
+`ifdef M2_CONSOLE
+	wire [8:0]   vstart = arc ? 9'd26 : 9'd15;     // (the console's picture from line 15; rtl/m2_vtiming.sv VVIS0 and rtl/m2_vdu.sv V_SHOWN must stay equal)
+`else
 	wire [8:0]   vstart = arc ? 9'd26 : 9'd20;
+`endif
 	wire [8:0]   ln_nx = vpos + vstart;
 	wire         ln_end = ln_nx != ln;
 	function automatic logic [10:0] vl(input logic [8:0] l);
@@ -54,9 +61,24 @@ module m2_bda (
 		ln <= ln_nx;
 	assign line = ln;
 
+	// A line is a plain compare with VLOC's count, and the count is 0 at the frame's start: measured on a Panasonic FZ-35S, a
+	// line of 0 on a progressive raster (262 lines at 15.7 kHz, 525 at 31.5 kHz) fires once a frame at the wrap, together
+	// with line 1 (the 0 lasts well under a microsecond there). On this raster it is line 1's compare. The OS video driver
+	// (devices/bdavideo/bdavideo.c) writes VLINE0 = 0 and enables INT_BDA_V0 to start its beam FIRQ, which then schedules
+	// each next line itself; without it the TE driver keeps every list waiting. The arcade monitor's 416-line raster is not
+	// measured: the same rule, as both measured progressive rasters agree.
+	// (The console's interlaced raster, M2_CONSOLE: on the FZ-35S field 0 starts with count 0 for half a line, then 1..262,
+	// and field 1 has 1..262 and then 263 for half a line; line 0 fires where the count becomes 0, in field 0 half a line
+	// before line 1, in field 1 with it. These whole-line fields count 1..263 and 1..262, and line 0 fires with line 1 in
+	// both. VLOC's bit 14 is the field there; 1 on a progressive raster, FZ-35S)
+`ifdef M2_CONSOLE
+	wire        vfld = arc | field;
+`endif
+	wire [10:0] vl0 = vint[30:20] == 11'd0 ? 11'd1 : vint[30:20];
+	wire [10:0] vl1 = vint[14:4] == 11'd0 ? 11'd1 : vint[14:4];
 	wire ln_ok = ln_end;
-	wire vhit0 = ln_ok && vl(ln_nx) == vint[30:20] && vint[30:20] != 11'd0;
-	wire vhit1 = ln_ok && vl(ln_nx) == vint[14:4] && vint[14:4] != 11'd0;
+	wire vhit0 = ln_ok && vl(ln_nx) == vl0;
+	wire vhit1 = ln_ok && vl(ln_nx) == vl1;
 
 	always_comb
 	begin
@@ -66,7 +88,11 @@ module m2_bda (
 			20'h10050: rd = pb_st | lines | (vint[31] ? 32'h1 << L_VINT0 : 32'h0) | (vint[15] ? 32'h1 << L_VINT1 : 32'h0);
 			20'h20000: rd = mcfg;
 			20'h20004: rd = mref;
-			20'h30000: rd = {18'h0, vl(ln), 3'b000};
+`ifdef M2_CONSOLE
+			20'h30000: rd = {17'h0, vfld, vl(ln), 3'b000};
+`else
+			20'h30000: rd = {17'h0, 1'b1, vl(ln), 3'b000};   // (bit 14, the field: 1 on a progressive raster, FZ-35S)
+`endif
 			20'h30004: rd = vint;
 			default: ;
 		endcase

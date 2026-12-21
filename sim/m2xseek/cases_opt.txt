@@ -1,0 +1,7 @@
+# lba count gap op w32 err abort opt: the option switched while reads go on. On, then on and turned off 1.5 ms into a
+# seek's hold (the answer goes at once), then a read with it off (not held), then on again (a seek, then the read time)
+1000 1 0 28 0 0 0 1
+5000 1 0 28 0 0 0 2
+5001 1 0 28 0 0 0 0
+9000 1 0 28 0 0 0 1
+9001 1 0 28 0 0 0 1

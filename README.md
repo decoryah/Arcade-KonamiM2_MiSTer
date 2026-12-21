@@ -6,6 +6,8 @@ Night** (`hellngt`) and **Total Vice** (`totlvice`), the fighting game **Battle 
 Eleven '98** (`heatof11`): two PowerPC 602s at 66.67 MHz, the BDA (memory controller, triangle engine, video, audio DSP), the CDE (the
 CD drive's ATAPI bus) and Konami's I/O, with each game's program and data on a CD; for the gun games also their YMZ280B sample chip and
 the light guns. Hell Night, Battle Tryst and Heat of Eleven each have their own build, with the Z buffer in the SDRAM board's memory.
+Tobe! Polystars has its own build too, without the gun games' sub board; it needs no SDRAM board.
+The same tree also builds the machine the board is based on, the 3DO M2 console, as a console core (The 3DO M2 console, below).
 Written from MAME 0.289's driver and its `3dom2.cpp` / `3dom2_te.cpp` devices, with MAME as the reference; the platform layer and the
 way each block is checked follow the owner's Gaelco 3D core, and the SDRAM builds' Z buffer is based on it.
 
@@ -65,10 +67,11 @@ Built with Quartus 17.0, each core's timing met on every clock (the slack on the
 | `KonamiM2HellNight` | 37,926 (90 %) | +1.309 ns | +0.227 ns | +0.290 ns |
 | `KonamiM2Tryst` | 40,046 (96 %) | +0.285 ns | +0.229 ns | +0.621 ns |
 | `KonamiM2Heat` | 36,470 (87 %) | +1.221 ns | +0.422 ns | +0.401 ns |
+| `3DOM2` | 40,556 (97 %) | +0.719 ns | +0.367 ns | +0.245 ns |
 
 | Game | Set | On this core |
 |---|---|---|
-| Tobe! Polystars (ver JAA, 1997) | `polystar` | plays, at full speed |
+| Tobe! Polystars (ver JAA, 1997) | `polystar` | plays, at full speed; its own build (`KonamiM2Polystars`) |
 | Evil Night (ver UBA, 1998) | `evilngt` | plays: light guns, up to three players |
 | Total Vice (ver EBA, 1997) | `totlvice` | plays: light guns, up to two players |
 | Hell Night (ver EAA, 1998) | `hellngt` | plays: light guns, up to three players, on the arcade monitor's 512 x 384; its own build (`KonamiM2HellNight`), needs the SDRAM board |
@@ -82,7 +85,7 @@ Built with Quartus 17.0, each core's timing met on every clock (the slack on the
 
    | On the SD card | What |
    |---|---|
-   | `_Arcade/cores/` | the four cores |
+   | `_Arcade/cores/` | the five cores |
    | `_Arcade/` | the six MRAs |
    | `m2mpegd/`, `Scripts/m2mpegd_autostart_on.sh`, `Scripts/m2mpegd_autostart_off.sh` | Battle Tryst's movies' decoder (Battle Tryst's movies, below) |
 
@@ -90,7 +93,8 @@ Built with Quartus 17.0, each core's timing met on every clock (the slack on the
 
    | Core | MRAs | Needs |
    |---|---|---|
-   | `KonamiM2_<date>.rbf` | Tobe! Polystars, Evil Night, Total Vice | |
+   | `KonamiM2_<date>.rbf` | Evil Night, Total Vice | |
+   | `KonamiM2Polystars_<date>.rbf` | Tobe! Polystars | |
    | `KonamiM2HellNight_<date>.rbf` | Hell Night | the SDRAM board |
    | `KonamiM2Tryst_<date>.rbf` | Battle Tryst | the SDRAM board |
    | `KonamiM2Heat_<date>.rbf` | Heat of Eleven '98 | the SDRAM board |
@@ -212,6 +216,70 @@ The decoder's messages go to `/tmp/m2mpegd.log` (in RAM, nothing is written to t
 On a MiSTerPi (kernel 5.15.1) and a DE10-Nano (6.18.38), both with the SDRAM board: the intro and attract movies looped,
 watched for tears and sound, none seen. The DE10-Nano ran the decoder overnight: 27,404 pictures, none late, no errors.
 
+## The 3DO M2 console (3DOM2)
+
+The same tree also builds the machine Konami's board is based on, as a console core: `3DOM2`, the Panasonic FZ-35S, an
+M2 with a DVD-ROM drive, a hard disk and 128 KB of battery-backed RAM. It goes in `_Console` and has no MRA. It needs
+the SDRAM board.
+
+No boot ROM, disc or hard disk image is in this repository; you supply your own.
+
+### Install
+
+1. `releases/3DOM2_<date>.rbf` to `/media/fat/_Console/`.
+2. A Main with the M2 change (until MiSTer's own Main has it) to `/media/fat/` beside your own, and in `MiSTer.ini`:
+
+   ```
+   [3DOM2]
+   main=<that Main's file name>
+   ```
+
+   Only 3DOM2 uses that Main then. Stock Main doesn't serve the FZ-35S's drives.
+3. In `/media/fat/games/3DOM2/`:
+
+   | File | What |
+   |---|---|
+   | `boot.rom` | the FZ-35S's boot ROM, used when none is picked in the OSD |
+   | your discs | `.chd`, `.cue` (with its `.bin`) or `.iso`, a 3DO-format `.iso` included |
+   | a hard disk image | `.img` or `.vhd`, only for a disc that installs to one |
+
+4. For movies, the decoder of Battle Tryst's movies (above): `m2mpegd` serves 3DOM2 too. Without it a game plays and
+   its movies are black.
+
+### Using it
+
+- Start 3DOM2 from the Console menu and pick a disc under *DVD-ROM drive*. Picking a disc while a game runs resets the
+  machine with the new disc, as the real unit does when its tray opens.
+- Games save to the battery RAM, `saves/3DOM2/battery.srm` (or a file picked under *Battery RAM*). Main makes and
+  formats the file if it's missing or empty. A save is written to the SD card when the OSD opens: open the OSD once
+  before you switch the MiSTer off.
+
+| Option | Values |
+|---|---|
+| DVD-ROM drive | the disc |
+| Battery RAM | the 128 KB save file |
+| Hard disk | a hard disk image |
+| Load Boot ROM | another boot ROM than `games/3DOM2/boot.rom` |
+| Control pads | M2 pad (analog), 3DO pad |
+| Video output | 480i, 480p |
+| Advanced: DVD-ROM seek time | Off (the default), On: each read takes about as long as the real drive's seek or read |
+
+Aspect ratio, Scale, CRT Adjust, Pause when OSD is open, SDRAM read timing and CPU 2 DEC interrupt are as in the
+arcade cores. The CPU caches are 8 KB each side.
+
+### Tested
+
+On a MiSTer with the SDRAM board, by tallendorf: IMSA Racing booted from a 3DO-format `.iso`, a race played and saved to the
+battery RAM; a game's save loaded again after a reset; a disc started from a CHD; a disc changed while a game runs.
+
+### Known issues
+
+- With *DVD-ROM seek time* Off the drive answers every read at once. With On it takes the real drive's usual seek time,
+  but a long read is still faster than on the real drive.
+- A save made after the OSD was last opened is lost if the MiSTer is switched off before the OSD opens again.
+- The battery clock reads 0.
+- A program that reads through a null pointer gets zeros and goes on; a real FZ-35S resets.
+
 ## Controls and OSD
 
 **Tobe! Polystars:** a joystick, Shoot, Bomb, Start and Coin, for two players. The default pad layout: B shoots, A bombs, Start,
@@ -231,10 +299,13 @@ Trigger, Reload, Start and Coin. The default pad layout: B is the trigger, A rel
   the stick points and back to the middle when it's let go; a full push keeps it moving, out to the edges) or Move (the stick
   moves the aim while it's pushed, as the d-pad does).
 - **Mouse**: its movement aims, its left button is the trigger and its right reloads, with a crosshair.
-- **Sinden**: a Sinden gun, with the white border it needs round the picture (Sinden border, below) and no crosshair.
-- **Light gun**: any other gun that MiSTer sees as a pad's left analog stick (GUN4IR and the like), with no border and no crosshair.
+- **Sinden**: a Sinden gun, with the white border it needs round the picture (Sinden border, below).
+- **Light gun**: any other gun that MiSTer sees as a pad's left analog stick (GUN4IR and the like), with no border.
 
-Crosshair (On, Off) is for the players on Controller or Mouse; a player's crosshair shows once that player has aimed or fired,
+Crosshair (On, Off; On by default) is for every gun player, whatever the Input: drawn where the game is told that player aims,
+so with a Sinden or another gun it shows the gun's tracking. A gun that depends on a tracking set-up (a Sinden's white border, a
+GUN4IR's IR markers) needs this as much as a pad does: it shows how precisely the gun is tracked, any jitter, and when the tracking
+struggles. Set it to Off to play without one. A player's crosshair shows once that player has aimed or fired,
 so an idle player's isn't in the way. Off-screen edge is for the guns: how near the left or right edge, or the top, a gun counts as
 off the screen. MiSTer gives a Sinden's trigger and reload as the mouse's buttons, and joins every mouse's and gun's buttons into
 one, so the mouse's buttons go to the first player on Mouse, Sinden or Light gun: two Sindens' triggers can't be told apart.
@@ -260,12 +331,12 @@ Pause again goes on (a reset ends it too). While paused, Step runs one frame and
 | CRT Adjust (page) | Off, On; H-Size 0 to +5 and -16 to -1, H-Position -48 to +16, V-Shift -16 to +15: rmonic79's CRT Adjust (`modules/crt-adjust`, `rtl/m2_crt.sv`) for an analog CRT, Hell Night's 24 kHz too: the picture is sized and moved through a line buffer while the sync keeps its timing, so the monitor stays locked. A size step is 1/80 of a pixel (1/64 in Hell Night), about 8 pixels across the picture; a position step is 2 pixels. The position stops where the picture would reach into the hsync pulse or past the line's end, so a line is always whole: in the 640 x 240 games H-Size +2 to +5 stop it further left (at +5 from -2: the picture moves 4 pixels left), and -13 to -16 at -47 and -46; in Hell Night it goes from -23 at H-Size 0 (-14 at -16, -25 at +5) to +16 (+14, +9 and +5 at H-Size +3, +4 and +5). Far left, the picture is in the black before it that a CRT measures: if its brightness changes there, move it back. Off, the picture passes straight through, as before |
 | P1 Input, P2 Input, P3 Input (gun games; P3 in Evil Night and Hell Night) | Controller (the default), Mouse, Sinden, Light gun: what the player aims with (above) |
 | Controller stick (shown with a player on Controller) | Position, Move |
-| Crosshair (shown with a player on Controller or Mouse) | On, Off: each such player's, once that player aims |
+| Crosshair (shown in the gun games) | On, Off: every gun player's, whatever the Input, once that player aims |
 | Sinden border (shown with a player on Sinden) | 16 px, 24 px, 8 px: the white border a Sinden gun needs (above) |
 | Off-screen edge (shown with a player on Sinden or Light gun) | 4 px, 2 px, 8 px, 10 px: a gun this near the left or right edge, or the top, is off the screen (to reload) |
 | Service mode | Off, On: the game's service menu |
 | Pause when OSD is open | Off, On |
-| Advanced: CPU caches (at reset) | 32 KB, 16 KB, 8 KB, 4 KB as the 602 (each side; Hell Night's build is fixed at 32 KB) |
+| Advanced: CPU caches (at reset) | 32 KB, 16 KB, 8 KB, 4 KB as the 602 (each side) |
 | Advanced: SDRAM read timing (Battle Tryst, Heat of Eleven, Hell Night) | Normal, Late: the Z buffer's reads a clock later, for a module that answers slowly |
 | Advanced: CPU 2 DEC interrupt | Off (the default), On: whether CPU 2 takes its decrementer exception. On is the 602's own behavior, but with it the M2 OS's scheduler can run on CPU 2 and corrupt its task queue (a freeze after hours); DEC counts either way |
 | DIP Switches | Polystars and Total Vice: Sound Output (Stereo, Mono), Flip Screen (Off, On). Evil Night and Hell Night: Flip Screen. Battle Tryst and Heat of Eleven: none |
@@ -339,11 +410,11 @@ The plan and how the machine is built are in [docs/design.md](docs/design.md); w
 | | |
 |---|---|
 | `KonamiM2.sv` | the MiSTer top level (`emu`) |
-| `rtl/` | the machine |
+| `rtl/` | the machine, the console's parts included |
 | `sim/` | Verilator benches (CRT Adjust's, `sim/crt`, Icarus Verilog), run from WSL; `sim/run_all.sh` runs them all, one PASS / FAIL line each |
 | `tools/` | the disc files' maker (`m2disc.py`, with `cdimage.py` and `cdfix.py`), MAME capture scripts (`tools/lua/`), the reports, the reference models (`tools/ref/`) |
 | `mra/`, `releases/`, `dist/` | MRAs, the tested RBFs with their fitter / timing summaries, release notes and zips |
-| `hps/m2mpegd/` | the MPEG decoder for Battle Tryst's movies, on the MiSTer's ARM (`m2mpegd`), its scripts and kernel module |
+| `hps/m2mpegd/` | the MPEG decoder for Battle Tryst's and the console's movies, on the MiSTer's ARM (`m2mpegd`), its scripts and kernel module |
 | `modules/` | vendored: rmonic79's CRT Adjust, with the owner's other cores' changes (`modules/VENDOR.md`) |
 | `sys/` | the MiSTer framework |
 
@@ -355,11 +426,11 @@ skipped.
 
 Quartus Prime Lite 17.0: open `KonamiM2.qpf` and compile; the RBF is `output_files/KonamiM2.rbf`.
 
-Or from the command line, with `quartus_sh` on the PATH: `python3 tools/build.py [default|hellngt|tryst|heat]` compiles the
-default build, Hell Night's, Battle Tryst's or Heat of Eleven's (the qsf's lines for it, its seed) in a copy under `build/`, and puts
-the RBF in `releases/` as `KonamiM2_<date>.rbf`, `KonamiM2HellNight_<date>.rbf`, `KonamiM2Tryst_<date>.rbf` or
-`KonamiM2Heat_<date>.rbf` (the names the MRAs ask for),
-with its fitter and timing summaries, if it meets timing on every clock. `tools/package.py` puts the games' builds of the
+Or from the command line, with `quartus_sh` on the PATH: `python3 tools/build.py [default|polystar|hellngt|tryst|heat|3dom2]` compiles
+the default build, Tobe! Polystars', Hell Night's, Battle Tryst's, Heat of Eleven's or the console's (the qsf's lines for it, its seed)
+in a copy under `build/`, and puts the RBF in `releases/` as `KonamiM2_<date>.rbf`, `KonamiM2Polystars_<date>.rbf`,
+`KonamiM2HellNight_<date>.rbf`, `KonamiM2Tryst_<date>.rbf` or `KonamiM2Heat_<date>.rbf` (the names the MRAs ask for), or
+`3DOM2_<date>.rbf`, with its fitter and timing summaries, if it meets timing on every clock. `tools/package.py` puts the games' builds of the
 release's date in its zip, with their MRAs and the movies' decoder (`hps/m2mpegd/build/`).
 
 ## Capturing from MAME
@@ -387,7 +458,9 @@ or from a given frame, for `sim/ppcreplay`; how to run it is at the top of the s
   arcade monitor's raster; the CD streaming; the MPEG unit's control and its decoder on the ARM with its kernel module; compressed
   texture loads), the CPUs as a 602 (its 3-clock float pipeline, its traps), the triangle engine's blender as measured on a real M2,
   Pause and Step, Sinden guns, the M48T58's clock and RAM, the fix for CPU 2's decrementer freeze, the CPU cache size option,
-  `tools/build.py`, `tools/cdimage.py`'s older CHDs.
+  `tools/build.py`, `tools/cdimage.py`'s older CHDs; the console core, 3DOM2 (the FZ-35S's IDE controller, battery RAM and
+  control pads, 480p output).
+* The ao486 MiSTer core: `rtl/ide.v` and `rtl/hps_ext.v`, the IDE drives' link to Main (their licenses are in the files).
 * The owner's Gaelco 3D core: the platform layer, the base of the Z buffer in the SDRAM (`rtl/m2_zmem.sv`), the way each block is
   checked, the benches and the release packaging.
 * **rmonic79 (Umberto Parisi)**, with Andrea Bogazzi (asturur): CRT Adjust (GPL-3.0-or-later).

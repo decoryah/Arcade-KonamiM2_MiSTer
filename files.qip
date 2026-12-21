@@ -25,6 +25,17 @@ set_global_assignment -name SYSTEMVERILOG_FILE rtl/m2_guns.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/m2_vdu.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/m2_te.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/m2_zmem.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/m2_lccd.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/m2_cdport.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/m2_hlink.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/m2_card.sv
+# (the FZ-35S build's M2X board, M2_FZ35: its IDE controller is MiSTer's shared IDE core and hps_ext, as ao486 has them)
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/m2_m2x.sv
+set_global_assignment -name VERILOG_FILE rtl/ide.v
+set_global_assignment -name VERILOG_FILE rtl/hps_ext.v
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/dpram.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/m2_cport.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/m2_dspp_fast.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/m2_dspp.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/m2_mpeg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/m2_cdda.sv

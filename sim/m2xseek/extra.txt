@@ -1,0 +1,10 @@
+# lba count [gap clocks]: a start, a repeat, a count of 0, sequential, backward 1, then 10.5 s idle (700,000,000 clocks) and a sequential read
+1000 4
+1000 2
+1002 0
+1004 1
+1003 1
+1004 1 700000000
+1005 1
+5000 1 600000000
+5001 1

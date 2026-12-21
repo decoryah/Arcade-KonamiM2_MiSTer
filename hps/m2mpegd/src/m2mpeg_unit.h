@@ -71,16 +71,19 @@ public:
 
 	// decode, format and 'store' (what the caller does with the formatted picture: called once, after format, possibly
 	// from another thread) with the work on two threads; the pictures and 'out' are what decode then format make, bit
-	// for bit. An I or P picture: the formatter's picture is an earlier one, so the second thread formats and stores it,
-	// then decodes the last part of the slices, while the first decodes the rest. A B picture (the formatter's picture
-	// is the one being decoded): half the slices each, then format and store. The two parts are whole slices in
-	// separate macroblocks; if they turn out not to be (an error, a part that doesn't end where the other starts,
-	// macroblocks in both), the picture is decoded again by decode alone. threads < 2: decode, format, store in turn.
-	// test_split: for tests, a split that isn't at a slice (odd values) or a share of the slices for the second
-	// thread in percent (even values > 0); 0: the unit's own choice
+	// for bit. The work is shared out as it goes: the slices, each decoded on its own, the first thread
+	// taking them from the picture's start and the second from its end until none is left; and the format in strips of
+	// 16 rows, taken the same way. The thread that formats the last strip stores. An I or P picture: the formatter's
+	// picture is an earlier one, so both format (and one stores) first, then decode. A B picture (the formatter's
+	// picture is the one being decoded): decode, then format and store. Each slice must be whole and in macroblocks of
+	// its own, after the earlier slices'; if one turns out not to be (an error, a slice that doesn't end where the next
+	// starts, macroblocks out of order), the picture is decoded again by decode alone. A picture with one slice, or
+	// threads < 2: decode, format, store in turn.
+	// test_split: for tests, an odd value moves every slice's start but the first by a byte, so that the parts can't
+	// be right and the picture is decoded again alone; other values do nothing
 	const char *decode_format(const m2mpeg_regs &regs, const uint8_t *slices, size_t size, m2mpeg_output &out, int threads,
 			const std::function<void (const m2mpeg_output &)> &store, int test_split = 0);
-	uint64_t split_pictures() const { return m_split; }     // pictures decoded in two parts
+	uint64_t split_pictures() const { return m_split; }     // pictures decoded by two threads
 	uint64_t split_fallbacks() const { return m_fallback; } // ... of which decoded again alone
 
 	// The picture the last decode made (4:2:0 planes), or nullptr
@@ -107,9 +110,23 @@ private:
 	};
 	std::unique_ptr<worker> m_worker;
 	uint64_t m_split = 0, m_fallback = 0;
+	// a slice of the picture being decoded by two threads: its start code's place, and what its decode_range said
+	struct slice_part
+	{
+		size_t pos;
+		const char *error;
+		m2_mpeg1_decoder::range_stop stop;
+		int32_t lo, hi;
+	};
+	std::vector<slice_part> m_slices;
 	m2_mpeg1_decoder::picture_params params_of(const m2mpeg_regs &regs) const;
 	void keep(const m2mpeg_regs &regs);
+	// format_picture = format_begin (the crop, which rows are written, the output's size; returns false if there is
+	// nothing to format) then format_rows for all its rows; format_rows makes rows ya..yb-1 (picture rows, inside the
+	// crop) and touches only those rows' bytes of 'out', so two threads can make different rows at once
 	void format_picture(const m2_mpeg1_decoder::picture *display, const m2mpeg_regs &regs, m2mpeg_output &out) const;
+	bool format_begin(const m2_mpeg1_decoder::picture *display, const m2mpeg_regs &regs, m2mpeg_output &out) const;
+	void format_rows(const m2_mpeg1_decoder::picture &pic, const m2mpeg_regs &regs, m2mpeg_output &out, uint32_t ya, uint32_t yb) const;
 	std::map<uint32_t, m2_mpeg1_decoder::picture> m_pictures;
 	m2_mpeg1_decoder::picture m_decoded;
 };
