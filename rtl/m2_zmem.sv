@@ -70,7 +70,10 @@ module m2_zmem #(
 	logic [255:0] z_rdata;
 	wire          o_done = o_on && z_d == o_t;
 	wire          o_free = !o_on || o_done;
-	wire          o_rd = o_free && (r_pend ? !r_on : l_rd) && r_m == 16'h0;
+	// (nor in the clock its line is pushed: q_v has the push a clock later, and the read went to the SDRAM ahead of that write. It
+	// takes the color path pushing a line of the Z memory while the Z cache misses on it: IMSA's shadow volume)
+	wire          r_now = push && l_wa == r_ax;
+	wire          o_rd = o_free && (r_pend ? !r_on : l_rd) && r_m == 16'h0 && !r_now;
 	wire          o_wq = o_free && !o_rd && q_old;
 	assign l_rdata = z_rdata;
 
@@ -132,7 +135,10 @@ module m2_zmem #(
 	// (for the bench: clk_mem's side's state read on clk)
 	assign idle = !o_on && !r_pend && q_n == 5'd0 && s_st == S_IDLE && s_t == o_t;
 	logic [15:0]  dq_in;
-	logic [6:0]   cap_v;
+	// (a stage between the pins' register and the line: nothing but dq_in before it, no enable, no reset, so the fitter can place it
+	// between the scattered DQ pins and the line's top word; neither merged away nor made a RAM-based shift register)
+	(* preserve, altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF" *) logic [15:0] dq_in2;
+	logic [7:0]   cap_v;
 	logic         rst_m, rst_m1;        // the reset, for clk_mem
 	always_ff @(posedge clk_mem) begin rst_m1 <= rst; rst_m <= rst_m1; end
 	always_ff @(posedge clk_mem)
@@ -142,11 +148,14 @@ module m2_zmem #(
 		n_dqm <= 2'b00;
 		s_ref <= s_ref + 11'd1;
 		s_due <= s_ref >= 11'(REFRESH);
-		// the read data: the pins' register every clock; a READ's mark behind it, by the pins' clock and CAP. The line's words come in
-		// order (0 to 15), so each goes in at the top and the line shifts down a word: a pin's register feeds one register, beside it
+		// the read data: the pins' register every clock, then dq_in2; a READ's mark behind it, by the pins' clock and CAP. The line's
+		// words come in order (0 to 15), so each goes in at the top and the line shifts down a word. (Before dq_in2 the hop from the
+		// pins' register to the line's top word missed timing at 133 MHz: Hell Night's fits, m2_zmem dq_in -> z_rdata, the I/O cell's clock
+		// skew 1.6 ns of the 7.5)
 		dq_in <= sd_dq_i;
-		cap_v <= {1'b0, cap_v[6:1]};
-		if (cap_v[0]) z_rdata <= {dq_in, z_rdata[255:16]};
+		dq_in2 <= dq_in;
+		cap_v <= {1'b0, cap_v[7:1]};
+		if (cap_v[0]) z_rdata <= {dq_in2, z_rdata[255:16]};
 		case (s_st)
 			S_INIT:
 			begin
@@ -189,12 +198,17 @@ module m2_zmem #(
 					n_dq <= s_d[16 * s_w +: 16];
 					n_oe <= 1'b1;
 					n_dqm <= {~s_d[256 + 2 * s_w + 1], ~s_d[256 + 2 * s_w]};
+					// (the byte masks on A12 and A11 as well, as MiSTer's cores drive them: on SDRAM modules whose chips' DQM pins are
+					// wired to those address lines, the DQM pins of the board go nowhere, and a masked word was written all the same:
+					// with a line of which the color path has only a part, the rest of its 16 words. A READ's stay 0. A12 and A11 are
+					// not column bits in these chips)
+					n_a[12:11] <= {~s_d[256 + 2 * s_w + 1], ~s_d[256 + 2 * s_w]};
 				end
 				else
 				begin
 					n_cmd <= C_READ;
-					if (rd_late) cap_v[6] <= 1'b1;
-					else cap_v[5] <= 1'b1;
+					if (rd_late) cap_v[7] <= 1'b1;
+					else cap_v[6] <= 1'b1;
 				end
 				s_w <= s_w + 4'd1;
 				if (s_w == 4'd15)
@@ -208,11 +222,11 @@ module m2_zmem #(
 				end
 			end
 			// after the last READ its data; after the last WRITE tWR, for a precharge that may come next
-			S_TAIL: begin s_n <= s_n + 16'd1; if (s_n == (s_wr ? 16'd1 : 16'd6)) begin z_d <= s_t; s_st <= S_IDLE; end end   // (a write's z_d again)
+			S_TAIL: begin s_n <= s_n + 16'd1; if (s_n == (s_wr ? 16'd1 : 16'd7)) begin z_d <= s_t; s_st <= S_IDLE; end end   // (a write's z_d again)
 			S_REF: begin s_n <= s_n + 16'd1; if (s_n == 16'd8) s_st <= S_IDLE; end    // (tRFC 66 ns)
 			default: s_st <= S_IDLE;
 		endcase
 		// (what's under way when clk's side resets is dropped there, o_t made z_d: so here)
-		if (rst_m) begin s_st <= S_INIT; s_n <= 16'd0; cap_v <= 7'd0; ready <= 1'b0; s_t <= z_d; op_v <= 4'h0; end
+		if (rst_m) begin s_st <= S_INIT; s_n <= 16'd0; cap_v <= 8'd0; ready <= 1'b0; s_t <= z_d; op_v <= 4'h0; end
 	end
 endmodule

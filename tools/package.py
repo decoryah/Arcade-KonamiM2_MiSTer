@@ -3,9 +3,10 @@
 
   _Arcade/<title>.mra                   the MRAs                (mra/*.mra that ask for KonamiM2, or for a game's own build below)
   _Arcade/cores/KonamiM2_<date>.rbf     the core                (releases/KonamiM2_<date>.rbf)
-  _Arcade/cores/KonamiM2Heat_<date>.rbf, KonamiM2Tryst_<date>.rbf, KonamiM2HellNight_<date>.rbf
-                                        Heat of Eleven's, Battle Tryst's and Hell Night's own builds, if releases/ has them for
-                                        the date (tools/build.py heat, tryst, hellngt); their MRAs only with them
+  _Arcade/cores/KonamiM2Heat_<date>.rbf, KonamiM2Tryst_<date>.rbf, KonamiM2HellNight_<date>.rbf, KonamiM2Polystars_<date>.rbf
+                                        Heat of Eleven's, Battle Tryst's, Hell Night's and Tobe! Polystars' own builds, if
+                                        releases/ has them for the date (tools/build.py heat, tryst, hellngt, polystar); their
+                                        MRAs only with them
 
 With Battle Tryst's build, also its movies' decoder on the ARM (hps/m2mpegd/README.md), if hps/m2mpegd/build/ has it
 (hps/m2mpegd/build_arm.sh):
@@ -39,7 +40,7 @@ def main(argv):
     rbf = rbfs[-1]
     date = re.search(r'KonamiM2_(.+)\.rbf$', rbf).group(1)
     # the games' own builds of the same date, if made
-    own = [r for r in (os.path.join(REPO, 'releases', '%s_%s.rbf' % (b, date)) for b in ('KonamiM2Heat', 'KonamiM2Tryst', 'KonamiM2HellNight'))
+    own = [r for r in (os.path.join(REPO, 'releases', '%s_%s.rbf' % (b, date)) for b in ('KonamiM2Heat', 'KonamiM2Tryst', 'KonamiM2HellNight', 'KonamiM2Polystars'))
            if os.path.exists(r)]
     names = ['KonamiM2'] + [re.search(r'(KonamiM2\w+)_', os.path.basename(r)).group(1) for r in own]
     files = []

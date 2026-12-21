@@ -17,8 +17,10 @@
 #include <cmath>
 #include <cstring>
 
-#if defined(M2MPEGD_FAST_IDCT) && defined(__ARM_NEON)
+#if (defined(M2MPEGD_FAST) || defined(M2MPEGD_FAST_IDCT)) && defined(__ARM_NEON)
 #include <arm_neon.h>
+#elif defined(M2MPEGD_FAST)
+#include "neon_model.h"     // a PC build: the same intrinsics in plain code, for the check on the emulator's MPEG dumps
 #endif
 
 
@@ -470,6 +472,38 @@ void m2_mpeg1_decoder::picture::allocate(uint32_t w, uint32_t h)
 //  Bitstream access
 //-------------------------------------------------
 
+#ifdef M2MPEGD_FAST
+//-------------------------------------------------
+//  m2mpegd only (not in MAME): the next
+//  32 bits of the stream from five bytes, for a
+//  32-bit CPU; zeros past the end, as peek_bits
+//-------------------------------------------------
+
+namespace {
+
+inline uint32_t window32(const uint8_t *data, size_t size, size_t pos)
+{
+	const size_t byte = pos >> 3;
+	const uint32_t shift = pos & 7;
+	if (byte + 5 <= size)
+	{
+		const uint8_t *const p = data + byte;
+		const uint32_t v = (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
+		return (v << shift) | (uint32_t(p[4]) >> (8 - shift));
+	}
+	uint64_t window = 0;
+	for (int i = 0; i < 5; ++i)
+		window = (window << 8) | ((byte + i < size) ? data[byte + i] : 0);
+	return uint32_t(window >> (8 - shift));
+}
+
+} // anonymous namespace
+
+uint32_t m2_mpeg1_decoder::peek_bits(uint32_t count) const
+{
+	return window32(m_data, m_size, m_bit_pos) >> (32 - count);
+}
+#else
 uint32_t m2_mpeg1_decoder::peek_bits(uint32_t count) const
 {
 	// Up to 32 bits from a 64-bit big-endian window; zeros past the end
@@ -488,6 +522,7 @@ uint32_t m2_mpeg1_decoder::peek_bits(uint32_t count) const
 	}
 	return uint32_t((window << (m_bit_pos & 7)) >> (64 - count));
 }
+#endif
 
 bool m2_mpeg1_decoder::at_start_code() const
 {
@@ -499,6 +534,183 @@ bool m2_mpeg1_decoder::at_start_code() const
 //  Blocks
 //-------------------------------------------------
 
+#ifdef M2MPEGD_FAST
+// m2mpegd only (not in MAME): the two block readers below with the stream position in a local and one 32-bit
+// window per coefficient (end of block, escape, the 16-bit table index and the sign bit are all in it; an escape is at
+// most 28 bits). The same codes, values, checks and final position as the readers after the #else.
+bool m2_mpeg1_decoder::decode_intra_block(int comp, int32_t *blk, int32_t qscale)
+{
+	std::fill_n(blk, 64, 0);
+
+	const uint8_t *const data = m_data;
+	const size_t size = m_size;
+	size_t pos = m_bit_pos;
+
+	// DC coefficient: differential from the previous block of the same component (code and value: at most 16 bits)
+	const vlc_table &dc_vlc = comp ? s_dc_size_chr_vlc : s_dc_size_lum_vlc;
+	uint32_t w = window32(data, size, pos);
+	const uint16_t dc_entry = dc_vlc.lut[w >> (32 - dc_vlc.bits)];
+	if (!dc_entry)
+		return false;
+	const uint32_t dc_len = dc_entry >> 8;
+
+	const uint32_t dc_size = dc_vlc.entries[dc_entry & 0xff].a;
+	int32_t diff = 0;
+	if (dc_size)
+	{
+		diff = (w << dc_len) >> (32 - dc_size);
+		if (!BIT(diff, dc_size - 1))
+			diff = diff - (1 << dc_size) + 1;
+	}
+	pos += dc_len + dc_size;
+	m_dc_pred[comp] += diff * 8;
+	blk[0] = m_dc_pred[comp];
+
+	// AC coefficients
+	const uint16_t *const lut = s_dct_coeff_vlc.lut.data();
+	const uint8_t *const quant = m_params.intra_quant;
+	for (int i = 0; ; )
+	{
+		int32_t run, level;
+
+		w = window32(data, size, pos);
+		if ((w >> 30) == 0x2)
+		{
+			pos += 2; // End of block
+			break;
+		}
+		else if ((w >> 26) == 0x1)
+		{
+			// Escape: 6 bits, run 6, level 8 or 16
+			run = (w >> 20) & 0x3f;
+			level = (w >> 12) & 0xff;
+			pos += 20;
+			if (level == 0)
+			{
+				level = (w >> 4) & 0xff;
+				pos += 8;
+			}
+			else if (level == 128)
+			{
+				level = int32_t((w >> 4) & 0xff) - 256;
+				pos += 8;
+			}
+			else if (level > 128)
+				level -= 256;
+		}
+		else
+		{
+			const uint16_t entry = lut[w >> 16];
+			if (!entry)
+			{
+				m_bit_pos = pos;
+				return false;
+			}
+			const uint32_t len = entry >> 8;
+			run = s_dct_coeff[entry & 0xff].a;
+			level = s_dct_coeff[entry & 0xff].b;
+			if ((w >> (31 - len)) & 1)
+				level = -level;
+			pos += len + 1;
+		}
+
+		i += run + 1;
+		if (i > 63)
+		{
+			m_bit_pos = pos;
+			return false;
+		}
+
+		// Intra dequantisation with MPEG-1 mismatch control
+		int32_t value = (2 * std::abs(level) * qscale * quant[i]) / 16;
+		if (value && !(value & 1))
+			--value;
+		blk[s_zigzag[i]] = std::clamp(level < 0 ? -value : value, -2048, 2047);
+	}
+	m_bit_pos = pos;
+	return true;
+}
+
+bool m2_mpeg1_decoder::decode_nonintra_block(int32_t *blk, int32_t qscale)
+{
+	std::fill_n(blk, 64, 0);
+
+	const uint8_t *const data = m_data;
+	const size_t size = m_size;
+	size_t pos = m_bit_pos;
+	const uint16_t *const lut = s_dct_coeff_vlc.lut.data();
+	const uint8_t *const quant = m_params.nonintra_quant;
+
+	for (int i = -1; ; )
+	{
+		int32_t run, level;
+
+		const uint32_t w = window32(data, size, pos);
+		if (i >= 0 && (w >> 30) == 0x2)
+		{
+			pos += 2; // End of block
+			break;
+		}
+		else if (i < 0 && (w >> 31) == 0x1)
+		{
+			// dct_coeff_first: '1s' is run 0, level 1
+			run = 0;
+			level = ((w >> 30) & 1) ? -1 : 1;
+			pos += 2;
+		}
+		else if ((w >> 26) == 0x1)
+		{
+			// Escape: 6 bits, run 6, level 8 or 16
+			run = (w >> 20) & 0x3f;
+			level = (w >> 12) & 0xff;
+			pos += 20;
+			if (level == 0)
+			{
+				level = (w >> 4) & 0xff;
+				pos += 8;
+			}
+			else if (level == 128)
+			{
+				level = int32_t((w >> 4) & 0xff) - 256;
+				pos += 8;
+			}
+			else if (level > 128)
+				level -= 256;
+		}
+		else
+		{
+			const uint16_t entry = lut[w >> 16];
+			if (!entry)
+			{
+				m_bit_pos = pos;
+				return false;
+			}
+			const uint32_t len = entry >> 8;
+			run = s_dct_coeff[entry & 0xff].a;
+			level = s_dct_coeff[entry & 0xff].b;
+			if ((w >> (31 - len)) & 1)
+				level = -level;
+			pos += len + 1;
+		}
+
+		i += run + 1;
+		if (i > 63 || level == 0)
+		{
+			m_bit_pos = pos;
+			return false;
+		}
+
+		// Non-intra dequantisation with MPEG-1 mismatch control
+		const int32_t sign = (level < 0) ? -1 : 1;
+		int32_t value = ((2 * level + sign) * qscale * quant[i]) / 16;
+		if (!(value & 1))
+			value -= (value > 0) ? 1 : (value < 0) ? -1 : 0;
+		blk[s_zigzag[i]] = std::clamp(value, -2048, 2047);
+	}
+	m_bit_pos = pos;
+	return true;
+}
+#else
 bool m2_mpeg1_decoder::decode_intra_block(int comp, int32_t *blk, int32_t qscale)
 {
 	std::fill_n(blk, 64, 0);
@@ -625,6 +837,7 @@ bool m2_mpeg1_decoder::decode_nonintra_block(int32_t *blk, int32_t qscale)
 	}
 	return true;
 }
+#endif
 
 // Inverse transform a block and store it (intra) or add it to the prediction
 void m2_mpeg1_decoder::add_block(picture &out, uint32_t mbx, uint32_t mby, int b, const int32_t *blk, bool intra)
@@ -649,6 +862,21 @@ void m2_mpeg1_decoder::add_block(picture &out, uint32_t mbx, uint32_t mby, int b
 		dst = &((b == 4) ? out.cb : out.cr)[(mby * 8) * stride + mbx * 8];
 	}
 
+#ifdef M2MPEGD_FAST
+	// m2mpegd only (not in MAME): a row of eight at a time. The narrowing to 16 bits saturates, which changes
+	// nothing: the clamps that follow are inside the 16-bit range. Intra: saturated to 0..255. Otherwise clamped to
+	// -256..255, added to the prediction (-256..510, no overflow) and saturated to 0..255.
+	const int16x8_t low = vdupq_n_s16(-256);
+	const int16x8_t high = vdupq_n_s16(255);
+	for (int y = 0; y < 8; ++y, dst += stride)
+	{
+		const int16x8_t pel = vcombine_s16(vqmovn_s32(vld1q_s32(&pels[y * 8])), vqmovn_s32(vld1q_s32(&pels[y * 8 + 4])));
+		if (intra)
+			vst1_u8(dst, vqmovun_s16(pel));
+		else
+			vst1_u8(dst, vqmovun_s16(vaddq_s16(vreinterpretq_s16_u16(vmovl_u8(vld1_u8(dst))), vminq_s16(vmaxq_s16(pel, low), high))));
+	}
+#else
 	for (int y = 0; y < 8; ++y)
 		for (int x = 0; x < 8; ++x)
 		{
@@ -656,6 +884,7 @@ void m2_mpeg1_decoder::add_block(picture &out, uint32_t mbx, uint32_t mby, int b
 			uint8_t &d = dst[y * stride + x];
 			d = intra ? uint8_t(std::clamp(pel, 0, 255)) : uint8_t(std::clamp(d + std::clamp(pel, -256, 255), 0, 255));
 		}
+#endif
 }
 
 
@@ -752,8 +981,185 @@ void predict_block(const uint8_t *ref, uint32_t width, uint32_t height, int32_t 
 		}
 }
 
+#ifdef M2MPEGD_FAST
+//-------------------------------------------------
+//  m2mpegd only (not in MAME): the
+//  prediction a row at a time, straight into the
+//  output picture
+//-------------------------------------------------
+//
+// predict16 / predict8: a 16 x 16 / 8 x 8 block from src (all the samples it reads are inside the reference) to dst, with
+// predict_block's four cases: (a + b + 1) >> 1 is VRHADD; (a + b + c + d + 2) >> 2 is two widening adds (at most 1020)
+// and a rounding narrowing shift, the sum of a row's two samples kept for the next row. avg: the result is averaged with
+// what dst holds, (dst + p + 1) >> 1, the second prediction of a two-way macroblock.
+
+inline void predict16(const uint8_t *src, uint32_t sstride, bool hx, bool hy, uint8_t *dst, uint32_t dstride, bool avg)
+{
+	auto put = [avg] (uint8_t *d, uint8x16_t v) { vst1q_u8(d, avg ? vrhaddq_u8(vld1q_u8(d), v) : v); };
+
+	if (hx && hy)
+	{
+		uint8x16_t a = vld1q_u8(src);
+		uint8x16_t b = vld1q_u8(src + 1);
+		uint16x8_t lo = vaddl_u8(vget_low_u8(a), vget_low_u8(b));
+		uint16x8_t hi = vaddl_u8(vget_high_u8(a), vget_high_u8(b));
+		for (int j = 0; j < 16; ++j, dst += dstride)
+		{
+			src += sstride;
+			a = vld1q_u8(src);
+			b = vld1q_u8(src + 1);
+			const uint16x8_t lo2 = vaddl_u8(vget_low_u8(a), vget_low_u8(b));
+			const uint16x8_t hi2 = vaddl_u8(vget_high_u8(a), vget_high_u8(b));
+			put(dst, vcombine_u8(vrshrn_n_u16(vaddq_u16(lo, lo2), 2), vrshrn_n_u16(vaddq_u16(hi, hi2), 2)));
+			lo = lo2;
+			hi = hi2;
+		}
+	}
+	else if (hx)
+	{
+		for (int j = 0; j < 16; ++j, src += sstride, dst += dstride)
+			put(dst, vrhaddq_u8(vld1q_u8(src), vld1q_u8(src + 1)));
+	}
+	else if (hy)
+	{
+		uint8x16_t a = vld1q_u8(src);
+		for (int j = 0; j < 16; ++j, dst += dstride)
+		{
+			src += sstride;
+			const uint8x16_t b = vld1q_u8(src);
+			put(dst, vrhaddq_u8(a, b));
+			a = b;
+		}
+	}
+	else
+	{
+		for (int j = 0; j < 16; ++j, src += sstride, dst += dstride)
+			put(dst, vld1q_u8(src));
+	}
+}
+
+inline void predict8(const uint8_t *src, uint32_t sstride, bool hx, bool hy, uint8_t *dst, uint32_t dstride, bool avg)
+{
+	auto put = [avg] (uint8_t *d, uint8x8_t v) { vst1_u8(d, avg ? vrhadd_u8(vld1_u8(d), v) : v); };
+
+	if (hx && hy)
+	{
+		uint16x8_t sum = vaddl_u8(vld1_u8(src), vld1_u8(src + 1));
+		for (int j = 0; j < 8; ++j, dst += dstride)
+		{
+			src += sstride;
+			const uint16x8_t sum2 = vaddl_u8(vld1_u8(src), vld1_u8(src + 1));
+			put(dst, vrshrn_n_u16(vaddq_u16(sum, sum2), 2));
+			sum = sum2;
+		}
+	}
+	else if (hx)
+	{
+		for (int j = 0; j < 8; ++j, src += sstride, dst += dstride)
+			put(dst, vrhadd_u8(vld1_u8(src), vld1_u8(src + 1)));
+	}
+	else if (hy)
+	{
+		uint8x8_t a = vld1_u8(src);
+		for (int j = 0; j < 8; ++j, dst += dstride)
+		{
+			src += sstride;
+			const uint8x8_t b = vld1_u8(src);
+			put(dst, vrhadd_u8(a, b));
+			a = b;
+		}
+	}
+	else
+	{
+		for (int j = 0; j < 8; ++j, src += sstride, dst += dstride)
+			put(dst, vld1_u8(src));
+	}
+}
+
+// One plane's block of a macroblock, as predict_block makes it, put into (or averaged into) the output picture. A block
+// that reaches outside the reference is made by predict_block itself (clamped samples) and copied.
+inline void predict_plane(const uint8_t *ref, uint32_t width, uint32_t height, int32_t x, int32_t y,
+		int32_t mvx, int32_t mvy, uint32_t size, uint8_t *dst, uint32_t dstride, bool avg)
+{
+	const int32_t sx = x + (mvx >> 1);
+	const int32_t sy = y + (mvy >> 1);
+	const bool hx = mvx & 1;
+	const bool hy = mvy & 1;
+
+	if (sx >= 0 && sy >= 0 && sx + int32_t(size) + hx <= int32_t(width) && sy + int32_t(size) + hy <= int32_t(height))
+	{
+		const uint8_t *const src = ref + sy * width + sx;
+		if (size == 16)
+			predict16(src, width, hx, hy, dst, dstride, avg);
+		else
+			predict8(src, width, hx, hy, dst, dstride, avg);
+	}
+	else
+	{
+		uint8_t block[256];
+		predict_block(ref, width, height, x, y, mvx, mvy, size, block);
+		if (size == 16)
+			predict16(block, 16, false, false, dst, dstride, avg);
+		else
+			predict8(block, 8, false, false, dst, dstride, avg);
+	}
+}
+#endif
+
 } // anonymous namespace
 
+#ifdef M2MPEGD_FAST
+// m2mpegd only (not in MAME): predict_macroblock (after the #else) without its buffers: the first prediction
+// goes straight into the output picture and a second one is averaged into it. The references are other pictures than
+// the output (m2mpeg_unit decodes into a picture of its own), so nothing read here was written here.
+void m2_mpeg1_decoder::predict_macroblock(picture &out, uint32_t mbx, uint32_t mby, bool use_forward, bool use_backward)
+{
+	const uint32_t cw = out.width / 2;
+	const uint32_t ch = out.height / 2;
+	uint8_t *const dst_y = &out.y[(mby * 16) * out.width + mbx * 16];
+	uint8_t *const dst_cb = &out.cb[(mby * 8) * cw + mbx * 8];
+	uint8_t *const dst_cr = &out.cr[(mby * 8) * cw + mbx * 8];
+	int count = 0;
+
+	for (int dir = 0; dir < 2; ++dir)
+	{
+		if (!(dir ? use_backward : use_forward))
+			continue;
+
+		const picture *ref = dir ? m_backward : m_forward;
+		if (!ref || ref->width != out.width || ref->height != out.height)
+			continue;
+
+		// Vectors in half pels; full pel vectors are scaled
+		const motion_vector &pmv = dir ? m_pmv_backward : m_pmv_forward;
+		const bool full_pel = dir ? m_params.backward_full_pel : m_params.forward_full_pel;
+		int32_t mvx = pmv.x;
+		int32_t mvy = pmv.y;
+		if (full_pel)
+		{
+			mvx *= 2;
+			mvy *= 2;
+		}
+
+		predict_plane(ref->y.data(), out.width, out.height, mbx * 16, mby * 16, mvx, mvy, 16, dst_y, out.width, count != 0);
+		predict_plane(ref->cb.data(), cw, ch, mbx * 8, mby * 8, mvx / 2, mvy / 2, 8, dst_cb, cw, count != 0);
+		predict_plane(ref->cr.data(), cw, ch, mbx * 8, mby * 8, mvx / 2, mvy / 2, 8, dst_cr, cw, count != 0);
+		++count;
+	}
+
+	// No usable reference: zeros
+	if (count == 0)
+	{
+		for (uint32_t j = 0; j < 16; ++j)
+			std::memset(dst_y + j * out.width, 0, 16);
+		for (uint32_t j = 0; j < 8; ++j)
+		{
+			std::memset(dst_cb + j * cw, 0, 8);
+			std::memset(dst_cr + j * cw, 0, 8);
+		}
+	}
+}
+#else
 // Form the macroblock's prediction in the output picture from the current
 // motion vectors (which equal the predictors after decoding)
 void m2_mpeg1_decoder::predict_macroblock(picture &out, uint32_t mbx, uint32_t mby, bool use_forward, bool use_backward)
@@ -807,6 +1213,7 @@ void m2_mpeg1_decoder::predict_macroblock(picture &out, uint32_t mbx, uint32_t m
 			}
 	}
 }
+#endif
 
 
 //-------------------------------------------------

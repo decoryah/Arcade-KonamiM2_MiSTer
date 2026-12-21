@@ -261,9 +261,6 @@ module ppc_pipe #(
 		m = (32'hffffffff >> mb) ^ (32'h7fffffff >> me);
 		return wrap ? ~m : m;
 	endfunction
-	function automatic logic [3:0] cmp4(input logic lt, input logic gt, input logic so);
-		return {lt, gt, !lt && !gt, so};
-	endfunction
 	function automatic logic [31:0] crmask(input logic [2:0] n);
 		return 32'hf0000000 >> {n, 2'b00};
 	endfunction
@@ -468,6 +465,8 @@ module ppc_pipe #(
 `endif
 	logic        sq_out;
 	wire         sq_wr = sq_kind == Q_STMW || sq_kind == Q_STSW || sq_kind == Q_DCBZ || sq_kind == Q_STWCX;
+	// (what d_va adds to sq_ea: the step while an access is out, for the next address; 0 as one goes out)
+	wire  [31:0] sq_step = !sq_out ? 32'd0 : sq_kind == Q_DCBZ ? 32'd8 : sq_kind == Q_LMW || sq_kind == Q_STMW ? 32'd4 : 32'd1;
 
 	// DIV
 	logic [31:0] dv_q, dv_r, dv_d;
@@ -1191,8 +1190,9 @@ module ppc_pipe #(
 		// the data request: X's single access, or SEQ's; the access, in its address clock
 		d_req = xstate == XS_SEQ ? !sq_out : x_ok && pd.m.mem;
 		// one adder for X's address (rA|0 + d or rB; the update forms' rA + d or rB) and SEQ's, each operand chosen before it
-		// (where the adder's own LUTs take the choice)
-		d_va = (xstate == XS_SEQ ? sq_ea : pd.ea_z ? 32'h0 : ra_v) + (xstate == XS_SEQ ? 32'h0 : pd.m.idx ? rb_v : simm);
+		// (where the adder's own LUTs take the choice). SEQ's start address is X's (exec takes it from here) and its next one
+		// too: with an access out (sq_out, d_req clear) d_va is sq_ea + the step, which seq_step takes as the access answers
+		d_va = (xstate == XS_SEQ ? sq_ea : pd.ea_z ? 32'h0 : ra_v) + (xstate == XS_SEQ ? sq_step : pd.m.idx ? rb_v : simm);
 		d_kill = a_flt;
 `ifdef PPC_DATA32
 		d_pa = a_pa; d_we = a_we; d_size = a_size; d_wdata = {32'h0, a_wdata};
@@ -1306,9 +1306,11 @@ module ppc_pipe #(
 	// a compare's field, which X writes with x_exec the only late choice (in the clock's block, after the states': from X's
 	// hazards through exec's choices to CRF was a long path)
 	wire         x_cr0ov = pd.cr0o == 2'd1 ? ad_ov : pd.cr0o == 2'd2 ? mulw[63:32] != {32{mulw[31]}} : 1'b0;
+	// (one unsigned compare and an equality: signed, the order is the unsigned one's reversed when the signs differ, and
+	// then the values differ)
 	wire  [31:0] cmp_b = !pd.cmp_i ? rb_v : pd.cmp_s ? simm : uimm;
-	wire  [3:0]  cmp_d = pd.cmp_s ? cmp4($signed(ra_v) < $signed(cmp_b), $signed(ra_v) > $signed(cmp_b), xerso) :
-		cmp4(ra_v < cmp_b, ra_v > cmp_b, xerso);
+	wire         cmp_ult = ra_v < cmp_b, cmp_eq = ra_v == cmp_b, cmp_f = pd.cmp_s && (ra_v[31] ^ cmp_b[31]);
+	wire  [3:0]  cmp_d = {cmp_ult ^ cmp_f, (!cmp_ult && !cmp_eq) ^ cmp_f, cmp_eq, xerso};
 
 	// the float moves' value, from pd.fm (FSEL: c if a >= 0.0, not NaN and positive or a zero, else b; MFFS: an integer, as
 	// the manual has it)
@@ -1838,8 +1840,11 @@ module ppc_pipe #(
 					// the comparisons of a trap and a division, a clock of their own: those of X's forwarded operands are too late
 					if (dv_tw)
 					begin
-						if ((dv_rd[4] && $signed(dv_q) < $signed(dv_d)) || (dv_rd[3] && $signed(dv_q) > $signed(dv_d)) ||
-							(dv_rd[2] && dv_q == dv_d) || (dv_rd[1] && dv_q < dv_d) || (dv_rd[0] && dv_q > dv_d))
+						// (one unsigned compare and an equality, as cmp_d's)
+						logic t_ult, t_eq, t_f;
+						t_ult = dv_q < dv_d; t_eq = dv_q == dv_d; t_f = dv_q[31] ^ dv_d[31];
+						if ((dv_rd[4] && (t_ult ^ t_f)) || (dv_rd[3] && ((!t_ult && !t_eq) ^ t_f)) ||
+							(dv_rd[2] && t_eq) || (dv_rd[1] && t_ult) || (dv_rd[0] && !t_ult && !t_eq))
 						begin
 							raise(EX_PROGRAM, 32'h20000);
 							exc_ipc <= mc_ipc;
@@ -1868,11 +1873,16 @@ module ppc_pipe #(
 					// restoring division, a bit a clock
 					if (dv_n != 0)
 					begin
+						// (the subtract's borrow is the compare; its bit 32 is dropped, as the remainder fits 32 bits)
 						logic [32:0] rem;
+						// verilator lint_off UNUSEDSIGNAL
+						logic [33:0] df;
+						// verilator lint_on UNUSEDSIGNAL
 						rem = {dv_r, dv_q[31]};
-						if (rem >= {1'b0, dv_d})
+						df = {1'b0, rem} - {2'b0, dv_d};
+						if (!df[33])
 						begin
-							dv_r <= 32'(rem - {1'b0, dv_d});
+							dv_r <= df[31:0];
 							dv_q <= {dv_q[30:0], 1'b1};
 						end
 						else
@@ -2031,8 +2041,9 @@ module ppc_pipe #(
 				6'h1c: wg(rA, rs_v & uimm);
 				6'h1d: wg(rA, rs_v & {op[15:0], 16'h0});
 				6'h1f: op1f();
-				6'h2e: begin sq_count <= 7'd32 - {2'b0, rD}; sq_reg <= rD; seq_start(Q_LMW, raz + simm, 4'd4); end
-				6'h2f: begin sq_count <= 7'd32 - {2'b0, rD}; sq_reg <= rD; sq_wdata <= {32'h0, rs_v}; seq_start(Q_STMW, raz + simm, 4'd4); end
+				// (SEQ's start addresses: d_va, rA|0 + d for these, rA|0 + rB for stwcx. and dcbz)
+				6'h2e: begin sq_count <= 7'd32 - {2'b0, rD}; sq_reg <= rD; seq_start(Q_LMW, d_va, 4'd4); end
+				6'h2f: begin sq_count <= 7'd32 - {2'b0, rD}; sq_reg <= rD; sq_wdata <= {32'h0, rs_v}; seq_start(Q_STMW, d_va, 4'd4); end
 				6'h3b, 6'h3f: opfp();
 `ifdef PPC_NO_FPDOUBLE
 				6'h32, 6'h33, 6'h36, 6'h37: raise(EX_CUT, EX_CUT_P);                                  // LFD, LFDU, STFD, STFDU
@@ -2218,7 +2229,7 @@ module ppc_pipe #(
 			begin
 				sq_wdata <= {32'h0, s};
 				// the reservation goes when the store is made (a fault keeps it)
-				if (reserved) seq_start(Q_STWCX, raz + b, 4'd4);
+				if (reserved) seq_start(Q_STWCX, d_va, 4'd4);
 				else crf[0] <= {3'b000, xerso};
 			end
 `ifndef PPC_NO_STRING
@@ -2240,7 +2251,7 @@ module ppc_pipe #(
 			begin
 				sq_count <= 7'd4;
 				sq_wdata <= 64'h0;
-				seq_start(Q_DCBZ, (raz + b) & ~32'd31, 4'd8);
+				seq_start(Q_DCBZ, d_va & ~32'd31, 4'd8);
 			end
 			// moves
 			10'h013: wg(rD, get_cr());                                                             // MFCR
@@ -2443,7 +2454,7 @@ module ppc_pipe #(
 				default: ;
 			endcase
 			sq_count <= sq_count - 7'd1;
-			sq_ea <= sq_ea + (sq_kind == Q_DCBZ ? 32'd8 : sq_kind == Q_LMW || sq_kind == Q_STMW ? 32'd4 : 32'd1);
+			sq_ea <= d_va;                  // (sq_ea + sq_step: d_req is clear)
 			if (seq_last()) ret_mc();
 		end
 	endtask

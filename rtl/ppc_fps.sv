@@ -158,13 +158,17 @@ module ppc_fps_it (
 				S_DIV:
 				begin
 					// a step: a quotient bit if r >= d, r - d if so, then r << 1. q = floor(mx * 2^27 / my)
+					// (each subtract's borrow is its compare)
 					logic [31:0] d, r1, r2;
+					logic [32:0] d1, d2;
 					logic b1, b2;
 					d = {8'h0, uy.m[47:24]};
-					b1 = r >= d;
-					r1 = {b1 ? r - d : r} << 1;
-					b2 = r1 >= d;
-					r2 = {b2 ? r1 - d : r1} << 1;
+					d1 = {1'b0, r} - {1'b0, d};
+					b1 = !d1[32];
+					r1 = {b1 ? d1[31:0] : r} << 1;
+					d2 = {1'b0, r1} - {1'b0, d};
+					b2 = !d2[32];
+					r2 = {b2 ? d2[31:0] : r1} << 1;
 					r <= r2;
 					q <= {q[25:0], b1, b2};
 					k <= k - 5'd1;

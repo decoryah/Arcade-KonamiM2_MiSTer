@@ -256,6 +256,11 @@ module m2_boot #(
 	logic [31:3] dma_a;
 	logic [63:0] dma_wd;
 	logic [7:0]  dma_be;
+	// the CDE's own DMA (it shares the bus's DMA port with the audio DSP's DMA out of a FIFO: below)
+	logic        cde_dma_rd, cde_dma_we, cde_dma_busy;
+	logic [31:3] cde_dma_a;
+	logic [63:0] cde_dma_wd;
+	logic [7:0]  cde_dma_be;
 
 	logic [2:0]  q_own [0:11];
 	logic [3:0]  q_n;
@@ -265,6 +270,13 @@ module m2_boot #(
 	logic [31:3] ata_m_a;
 	logic        dsp_m_rd, dsp_m_busy, dsp_m_ready;
 	logic [31:3] dsp_m_a;
+	// (the audio DSP's DMA out of a FIFO, on the bus's DMA port below; every build)
+	// verilator lint_off UNUSEDSIGNAL
+	logic        dw_we, dw_taken;
+	logic [31:3] dw_a;
+	logic [63:0] dw_wd;
+	logic [7:0]  dw_be;
+	// verilator lint_on UNUSEDSIGNAL
 	logic        mpg_m_rd;
 	// verilator lint_off UNUSEDSIGNAL
 	logic        mpg_m_busy, mpg_m_ready;   // (not used in a build without MPEG_CTL)
@@ -385,10 +397,11 @@ module m2_boot #(
 
 	// ---- the registers: one CPU's access at a time: the choice, the access, the answer, a clock each ----------------------
 	logic [N-1:0] u_pend;
+	logic        s_clr;
 `ifdef MPEG_HPS
-	wire         n_req = u_pend != 2'b00 && !mpg_hold;      // (the MPEG unit's log of its register writes has room)
+	wire         n_req = u_pend != 2'b00 && !mpg_hold && !s_clr;   // (the MPEG unit's log of its register writes has room)
 `else
-	wire         n_req = u_pend != 2'b00;
+	wire         n_req = u_pend != 2'b00 && !s_clr;         // (not while the stubs' table is cleared after a reset)
 `endif
 	wire         n_s = !u_pend[0];
 	logic        u_req, u_s, a_req, a_s, a_we;
@@ -411,11 +424,8 @@ module m2_boot #(
 		end
 
 	// ---- the register stubs -------------------------------------------------------------------------------------------
-	localparam int NS = 16;
-	logic [31:0] sa [0:NS-1];
-	logic [31:0] sv [0:NS-1];
-	logic [NS-1:0] s_used;
-	logic [3:0]  s_next;
+	// (rtl: m2_stubs, below: a word written at an address no device has is kept and read back)
+	logic [31:0] s_d;
 
 	// bytes [off, off + n) of a word, big-endian, right-aligned
 	function automatic logic [63:0] rd_bytes(input logic [63:0] w, input logic [2:0] off, input logic [3:0] n);
@@ -439,6 +449,8 @@ module m2_boot #(
 	wire         u_kio = u_pa[31:24] == 8'h37;
 	wire         u_ata = u_pa[31:24] == 8'h3f;
 	wire         u_te = u_pa[31:16] == 16'h0004;
+	// (0x000C0000-0x000FFFFF: reads of the TRAM, answered by the TE; writes as before. rtl/m2_te.sv, rule CPU-TRAM; every build)
+	wire         u_tram = u_bda && u_pa[19:18] == 2'b11;
 	wire         u_dsp = u_pa[31:16] == 16'h0006;
 `ifdef MPEG_CTL
 	wire         u_mpg = u_pa[31:16] == 16'h0008;
@@ -481,10 +493,21 @@ module m2_boot #(
 		.clk, .rst,
 		.a(u_pa[15:2]), .we(u_req && u_we && u_cde), .wd(u_wdata[31:0]), .rd(cde_rd),
 		.soft_rst, .intr(cde_int),
-		.dma_rd, .dma_we, .dma_a, .dma_wd, .dma_be, .dma_busy, .dma_ready, .dma_dout(ddr_dout),
+		.dma_rd(cde_dma_rd), .dma_we(cde_dma_we), .dma_a(cde_dma_a), .dma_wd(cde_dma_wd), .dma_be(cde_dma_be),
+		.dma_busy(cde_dma_busy), .dma_ready, .dma_dout(ddr_dout),
 		.ata_rd(cd_rd), .ata_valid(cd_valid), .ata_d(cd_d)
 	);
 	// verilator lint_on PINCONNECTEMPTY
+	// The bus's DMA port: the CDE's DMA, then the audio DSP's DMA out of a FIFO (the chip's)
+	wire         cde_go = cde_dma_rd || cde_dma_we;
+	wire         dw_go = dw_we && !cde_go && !rst;
+	assign dw_taken = dw_go && !dma_busy;
+	assign dma_rd = cde_dma_rd;
+	assign dma_we = cde_go ? cde_dma_we : dw_go;
+	assign dma_a  = cde_go ? cde_dma_a : dw_a;
+	assign dma_wd = cde_go ? cde_dma_wd : dw_wd;
+	assign dma_be = cde_go ? cde_dma_be : dw_be;
+	assign cde_dma_busy = dma_busy;
 	m2_vdu vdu
 	(
 		.clk, .rst, .arc,
@@ -497,6 +520,7 @@ module m2_boot #(
 	(
 		.clk, .rst,
 		.a(u_pa[15:2]), .we(u_req && u_we && u_te), .wd(u_wdata[31:0]), .rd(te_rd),
+		.pre_a(c_u_pa[n_s][19:2]),
 		.intr(te_int),
 		.m_rd(te_m_rd), .m_we(te_m_we), .m_a(te_m_a), .m_wd(te_m_wd), .m_be(te_m_be), .m_busy(te_m_busy), .m_ready(te_m_ready), .m_dout(ddr_dout),
 `ifdef Z_SDRAM
@@ -541,11 +565,17 @@ module m2_boot #(
 	wire         dac_tick = dac_n == 11'd1511 && !hold;
 	wire         dac_half = dac_n == 11'd755 && !hold;
 	always_ff @(posedge clk) dac_n <= rst || dac_tick ? 11'd0 : hold ? dac_n : dac_n + 11'd1;
+`ifdef DSPP_FAST
+	// (the audio DSP that takes a code word a clock, as the chip; same ports)
+	m2_dspp_fast dsp
+`else
 	m2_dspp dsp
+`endif
 	(
 		.clk, .rst,
 		.pre_a(c_u_pa[n_s][11:2]), .a(u_pa[15:2]), .we(u_req && u_we && u_dsp), .wd(u_wdata[31:0]), .rd(dsp_rd), .intr(dsp_int),
 		.m_rd(dsp_m_rd), .m_a(dsp_m_a), .m_busy(dsp_m_busy), .m_ready(dsp_m_ready), .m_dout(ddr_dout),
+		.mw_we(dw_we), .mw_a(dw_a), .mw_wd(dw_wd), .mw_be(dw_be), .mw_taken(dw_taken),
 		.dac_tick, .dac_l, .dac_r
 	);
 	logic        cd_play, cd_stop, cd_playing, cd_finished, cd_paused;
@@ -676,45 +706,13 @@ module m2_boot #(
 		.ee_wr(ld_wr && ld_sel == 3'd2 && ld_addr < 26'd128), .ee_a(ld_addr[6:0]), .ee_d(ld_data), .ee_ua, .ee_ud, .ee_chg
 	);
 
-	// the stubs' compares a clock early, on the address the choice takes (s_hit: the entry with u_pa's word), with the write
-	// of the clock in them (the stubs' words are written by u_req's access, to entry s_k): from u_pa through the compares to
-	// the words was a long path. An address is in one entry at most
-	logic [NS-1:0] s_hit;
-	logic [3:0]  s_k;
-	wire         s_wr = u_req && u_we && !(u_cde || u_bda || u_kio || u_ata || u_dsp || u_ymz);
-	wire  [31:2] s_na = c_u_pa[n_s][31:2];
-	always_comb
-	begin
-		s_k = s_next;
-		for (int i = NS - 1; i >= 0; i--) if (s_hit[i]) s_k = 4'(i);
-	end
-	always_ff @(posedge clk)
-		for (int i = 0; i < NS; i++)
-			s_hit[i] <= !rst && (s_wr && s_k == 4'(i) ? u_pa[31:2] == s_na : s_used[i] && sa[i][31:2] == s_na);
-	// a write's word, the entry's with the access's bytes in it, apart from the read's (whose choice of the devices' words
-	// was in the write's path; no read of a device's address takes an entry's word, so what one holds for TE is unseen)
-	logic [31:0] s_w;
-	always_comb
-	begin
-		s_w = 32'h0;
-		for (int i = 0; i < NS; i++) s_w = s_w | (s_hit[i] ? sv[i] : 32'h0);
-		for (int j = 0; j < 4; j++)
-			if (4'(j) < u_size && 32'(u_pa[1:0]) + j < 4)
-				s_w[8 * (3 - (32'(u_pa[1:0]) + j)) +: 8] = u_wdata[8 * (32'(u_size) - 1 - j) +: 8];
-	end
-`ifdef VERILATOR
-	// (the compares as they were, on u_pa)
-	always_ff @(posedge clk)
-		if (!rst && u_req)
-		begin
-			logic oh;
-			logic [3:0] ok;
-			oh = 1'b0; ok = s_next;
-			for (int i = 0; i < NS; i++)
-				if (s_used[i] && sa[i] == {u_pa[31:2], 2'b00} && !oh) begin oh = 1'b1; ok = 4'(i); end
-			if (oh != (s_hit != '0) || ok != s_k) $display("STUB hit wrong %08x", u_pa);
-		end
-`endif
+	// a write that is kept: not a device's (the BDA's megabyte has the Triangle Engine, the DSP and the MPEG unit in it)
+	wire         s_wr = u_we && !(u_cde || u_bda || u_kio || u_ata || u_dsp || u_tk || u_ymz);
+	m2_stubs stubs (
+		.clk, .rst,
+		.na(c_u_pa[n_s][31:2]), .req(u_req), .pa(u_pa), .keep(s_wr), .size(u_size), .wdata(u_wdata),
+		.d(s_d), .clr(s_clr)
+	);
 
 	always_ff @(posedge clk)
 		if (a_req) u_rdata <= a_we ? 64'h0 : rd_bytes({a_w[7:0], a_w[15:8], a_w[23:16], a_w[31:24], 32'h0} >> 32, {1'b0, a_off}, a_size);
@@ -723,19 +721,15 @@ module m2_boot #(
 	begin
 		if (rst)
 		begin
-			s_used <= 16'h0000; s_next <= 4'd0;
 			st_ndev <= 32'h0; st_dev_a <= 32'h0; st_dev_d <= 32'h0; st_dev_w <= 1'b0;
 		end
 		else if (u_req)
 		begin
 			// the 32-bit word at the address (an access inside it, in its bytes)
-			logic hit;
-			logic [3:0] k;
 			logic [31:0] w, fv;
-			hit = s_hit != '0; k = s_k; w = 32'h0;
-			for (int i = 0; i < NS; i++) w = w | (s_hit[i] ? sv[i] : 32'h0);
+			w = s_d;
 			if (u_cde) w = cde_rd;
-			if (u_te) w = te_rd;
+			if (u_te || u_tram) w = te_rd;
 			else if (u_dsp) w = dsp_rd;
 			else if (u_mpg) w = mpg_rd;
 			else if (u_bda) w = bda_rd;
@@ -744,16 +738,7 @@ module m2_boot #(
 			if (u_tk) w = {2{tk_q, 8'h00}};
 			if (u_ymz) w = {ymz_ext, 8'h00, ymz_st, 8'h00};
 			if (!u_we && fixed_rd(u_pa[31:2], u_s, arc, fv)) w = fv;
-			if (u_we && (u_cde || u_bda || u_kio || u_ata || u_dsp || u_tk || u_ymz)) a_w <= 32'h0;
-			else if (u_we)
-			begin
-				sa[k] <= {u_pa[31:2], 2'b00};
-				sv[k] <= s_w;
-				s_used[k] <= 1'b1;
-				if (!hit) s_next <= s_next + 4'd1;
-				a_w <= 32'h0;
-			end
-			else a_w <= w;
+			a_w <= u_we ? 32'h0 : w;
 			a_we <= u_we; a_off <= u_pa[1:0]; a_size <= u_size;
 			st_ndev <= st_ndev + 32'd1;
 			st_dev_a <= u_pa;
@@ -799,5 +784,77 @@ module m2_boot #(
 			for (int j = 0; j < 2; j++) begin p_ret[j] <= 0; p_il[j] <= 0; p_dl[j] <= 0; p_wf[j] <= 0; p_dr[j] <= 0; p_wn[j] <= 0; end
 		end
 	end
+`endif
+endmodule
+
+// m2_stubs: the register stubs. A word written at an address no device has is kept and read back. The words are in a table
+// of 256 (block RAM), each at the place its address folds to, with the rest of the address beside it: a second address that
+// folds to the same place takes it over. (Before: 16 entries in flip-flops, compared in parallel, the oldest
+// replaced.) An access is known a clock early (na, the address the choice takes: the table is read on it), then made (req,
+// pa; keep: a write to keep): d is the word kept at pa, 0 if none. The table is cleared after a reset: 256 clocks (clr) in
+// which there must be no access. sim/stubs: against an exact model.
+// With STUB_CHECK (simulation) an exact model is kept beside it here too: "STUB differs" if the table ever answers otherwise,
+// i.e. two addresses in use met in one place; "STUB new" for each address kept.
+module m2_stubs (
+	input  logic        clk,
+	input  logic        rst,
+	input  logic [31:2] na,
+	input  logic        req,
+	input  logic [31:0] pa,
+	input  logic        keep,
+	input  logic [3:0]  size,
+	input  logic [63:0] wdata,
+	output logic [31:0] d,
+	output logic        clr
+);
+	function automatic logic [7:0] fold(input logic [31:2] a);
+		return a[9:2] ^ a[17:10] ^ a[25:18] ^ {2'b00, a[31:26]};
+	endfunction
+	// a write's word: the word there with the access's bytes in it
+	function automatic logic [31:0] put(input logic [31:0] was, input logic [1:0] off, input logic [3:0] n, input logic [63:0] wd);
+		logic [31:0] v;
+		v = was;
+		for (int j = 0; j < 4; j++)
+			if (4'(j) < n && 32'(off) + j < 4)
+				v[8 * (3 - (32'(off) + j)) +: 8] = wd[8 * (32'(n) - 1 - j) +: 8];
+		return v;
+	endfunction
+	(* ramstyle = "no_rw_check" *) logic [54:0] mem [0:255];       // {used, address 31:10, the word}
+	logic [54:0] q, fw;                 // the entry read; the last one written (the table's, a clock before it can be read)
+	logic [7:0]  fwi, ci;
+	logic        fwv;
+	wire  [7:0]  ui = fold(pa[31:2]);
+	wire  [54:0] e = fwv && fwi == ui ? fw : q;
+	wire         hit = e[54] && e[53:32] == pa[31:10];
+	assign d = hit ? e[31:0] : 32'h0;
+	wire  [31:0] w = put(d, pa[1:0], size, wdata);
+	wire         wr = req && keep;
+	always_ff @(posedge clk)
+	begin
+		q <= mem[fold(na)];
+		if (clr || wr) mem[clr ? ci : ui] <= clr ? 55'h0 : {1'b1, pa[31:10], w};
+		if (rst) begin clr <= 1'b1; ci <= 8'd0; fwv <= 1'b0; end
+		else if (clr)
+		begin
+			ci <= ci + 8'd1;
+			if (ci == 8'hff) clr <= 1'b0;
+		end
+		else if (wr) begin fw <= {1'b1, pa[31:10], w}; fwi <= ui; fwv <= 1'b1; end
+	end
+`ifdef STUB_CHECK
+	logic [31:0] exact [logic [31:2]];
+	always_ff @(posedge clk)
+		if (rst) exact.delete();
+		else if (req)
+		begin
+			logic [31:0] x;
+			x = exact.exists(pa[31:2]) ? exact[pa[31:2]] : 32'h0;
+			if (x != d) $display("STUB differs %08x: the table %08x, exactly %08x", pa, d, x);
+			if (wr)
+			begin
+				if (!exact.exists(pa[31:2])) $display("STUB new %08x at %02x, %0d kept", {pa[31:2], 2'b00}, ui, exact.size() + 1);
+				exact[pa[31:2]] = put(x, pa[1:0], size, wdata);
+			end
+		end
 `endif
 endmodule

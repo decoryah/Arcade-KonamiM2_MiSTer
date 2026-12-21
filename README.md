@@ -6,6 +6,7 @@ Night** (`hellngt`) and **Total Vice** (`totlvice`), the fighting game **Battle 
 Eleven '98** (`heatof11`): two PowerPC 602s at 66.67 MHz, the BDA (memory controller, triangle engine, video, audio DSP), the CDE (the
 CD drive's ATAPI bus) and Konami's I/O, with each game's program and data on a CD; for the gun games also their YMZ280B sample chip and
 the light guns. Hell Night, Battle Tryst and Heat of Eleven each have their own build, with the Z buffer in the SDRAM board's memory.
+Tobe! Polystars has its own build too, without the gun games' sub board; it needs no SDRAM board.
 Written from MAME 0.289's driver and its `3dom2.cpp` / `3dom2_te.cpp` devices, with MAME as the reference; the platform layer and the
 way each block is checked follow the owner's Gaelco 3D core, and the SDRAM builds' Z buffer is based on it.
 
@@ -68,7 +69,7 @@ Built with Quartus 17.0, each core's timing met on every clock (the slack on the
 
 | Game | Set | On this core |
 |---|---|---|
-| Tobe! Polystars (ver JAA, 1997) | `polystar` | plays, at full speed |
+| Tobe! Polystars (ver JAA, 1997) | `polystar` | plays, at full speed; its own build (`KonamiM2Polystars`) |
 | Evil Night (ver UBA, 1998) | `evilngt` | plays: light guns, up to three players |
 | Total Vice (ver EBA, 1997) | `totlvice` | plays: light guns, up to two players |
 | Hell Night (ver EAA, 1998) | `hellngt` | plays: light guns, up to three players, on the arcade monitor's 512 x 384; its own build (`KonamiM2HellNight`), needs the SDRAM board |
@@ -82,7 +83,7 @@ Built with Quartus 17.0, each core's timing met on every clock (the slack on the
 
    | On the SD card | What |
    |---|---|
-   | `_Arcade/cores/` | the four cores |
+   | `_Arcade/cores/` | the five cores |
    | `_Arcade/` | the six MRAs |
    | `m2mpegd/`, `Scripts/m2mpegd_autostart_on.sh`, `Scripts/m2mpegd_autostart_off.sh` | Battle Tryst's movies' decoder (Battle Tryst's movies, below) |
 
@@ -90,7 +91,8 @@ Built with Quartus 17.0, each core's timing met on every clock (the slack on the
 
    | Core | MRAs | Needs |
    |---|---|---|
-   | `KonamiM2_<date>.rbf` | Tobe! Polystars, Evil Night, Total Vice | |
+   | `KonamiM2_<date>.rbf` | Evil Night, Total Vice | |
+   | `KonamiM2Polystars_<date>.rbf` | Tobe! Polystars | |
    | `KonamiM2HellNight_<date>.rbf` | Hell Night | the SDRAM board |
    | `KonamiM2Tryst_<date>.rbf` | Battle Tryst | the SDRAM board |
    | `KonamiM2Heat_<date>.rbf` | Heat of Eleven '98 | the SDRAM board |
@@ -231,10 +233,13 @@ Trigger, Reload, Start and Coin. The default pad layout: B is the trigger, A rel
   the stick points and back to the middle when it's let go; a full push keeps it moving, out to the edges) or Move (the stick
   moves the aim while it's pushed, as the d-pad does).
 - **Mouse**: its movement aims, its left button is the trigger and its right reloads, with a crosshair.
-- **Sinden**: a Sinden gun, with the white border it needs round the picture (Sinden border, below) and no crosshair.
-- **Light gun**: any other gun that MiSTer sees as a pad's left analog stick (GUN4IR and the like), with no border and no crosshair.
+- **Sinden**: a Sinden gun, with the white border it needs round the picture (Sinden border, below).
+- **Light gun**: any other gun that MiSTer sees as a pad's left analog stick (GUN4IR and the like), with no border.
 
-Crosshair (On, Off) is for the players on Controller or Mouse; a player's crosshair shows once that player has aimed or fired,
+Crosshair (On, Off; On by default) is for every gun player, whatever the Input: drawn where the game is told that player aims,
+so with a Sinden or another gun it shows the gun's tracking. A gun that depends on a tracking set-up (a Sinden's white border, a
+GUN4IR's IR markers) needs this as much as a pad does: it shows how precisely the gun is tracked, any jitter, and when the tracking
+struggles. Set it to Off to play without one. A player's crosshair shows once that player has aimed or fired,
 so an idle player's isn't in the way. Off-screen edge is for the guns: how near the left or right edge, or the top, a gun counts as
 off the screen. MiSTer gives a Sinden's trigger and reload as the mouse's buttons, and joins every mouse's and gun's buttons into
 one, so the mouse's buttons go to the first player on Mouse, Sinden or Light gun: two Sindens' triggers can't be told apart.
@@ -260,7 +265,7 @@ Pause again goes on (a reset ends it too). While paused, Step runs one frame and
 | CRT Adjust (page) | Off, On; H-Size 0 to +5 and -16 to -1, H-Position -48 to +16, V-Shift -16 to +15: rmonic79's CRT Adjust (`modules/crt-adjust`, `rtl/m2_crt.sv`) for an analog CRT, Hell Night's 24 kHz too: the picture is sized and moved through a line buffer while the sync keeps its timing, so the monitor stays locked. A size step is 1/80 of a pixel (1/64 in Hell Night), about 8 pixels across the picture; a position step is 2 pixels. The position stops where the picture would reach into the hsync pulse or past the line's end, so a line is always whole: in the 640 x 240 games H-Size +2 to +5 stop it further left (at +5 from -2: the picture moves 4 pixels left), and -13 to -16 at -47 and -46; in Hell Night it goes from -23 at H-Size 0 (-14 at -16, -25 at +5) to +16 (+14, +9 and +5 at H-Size +3, +4 and +5). Far left, the picture is in the black before it that a CRT measures: if its brightness changes there, move it back. Off, the picture passes straight through, as before |
 | P1 Input, P2 Input, P3 Input (gun games; P3 in Evil Night and Hell Night) | Controller (the default), Mouse, Sinden, Light gun: what the player aims with (above) |
 | Controller stick (shown with a player on Controller) | Position, Move |
-| Crosshair (shown with a player on Controller or Mouse) | On, Off: each such player's, once that player aims |
+| Crosshair (shown in the gun games) | On, Off: every gun player's, whatever the Input, once that player aims |
 | Sinden border (shown with a player on Sinden) | 16 px, 24 px, 8 px: the white border a Sinden gun needs (above) |
 | Off-screen edge (shown with a player on Sinden or Light gun) | 4 px, 2 px, 8 px, 10 px: a gun this near the left or right edge, or the top, is off the screen (to reload) |
 | Service mode | Off, On: the game's service menu |
@@ -355,10 +360,10 @@ skipped.
 
 Quartus Prime Lite 17.0: open `KonamiM2.qpf` and compile; the RBF is `output_files/KonamiM2.rbf`.
 
-Or from the command line, with `quartus_sh` on the PATH: `python3 tools/build.py [default|hellngt|tryst|heat]` compiles the
-default build, Hell Night's, Battle Tryst's or Heat of Eleven's (the qsf's lines for it, its seed) in a copy under `build/`, and puts
-the RBF in `releases/` as `KonamiM2_<date>.rbf`, `KonamiM2HellNight_<date>.rbf`, `KonamiM2Tryst_<date>.rbf` or
-`KonamiM2Heat_<date>.rbf` (the names the MRAs ask for),
+Or from the command line, with `quartus_sh` on the PATH: `python3 tools/build.py [default|polystar|hellngt|tryst|heat]` compiles
+the default build, Tobe! Polystars', Hell Night's, Battle Tryst's or Heat of Eleven's (the qsf's lines for it, its seed) in a copy
+under `build/`, and puts the RBF in `releases/` as `KonamiM2_<date>.rbf`, `KonamiM2Polystars_<date>.rbf`,
+`KonamiM2HellNight_<date>.rbf`, `KonamiM2Tryst_<date>.rbf` or `KonamiM2Heat_<date>.rbf` (the names the MRAs ask for),
 with its fitter and timing summaries, if it meets timing on every clock. `tools/package.py` puts the games' builds of the
 release's date in its zip, with their MRAs and the movies' decoder (`hps/m2mpegd/build/`).
 
